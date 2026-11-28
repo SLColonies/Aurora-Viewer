@@ -307,6 +307,24 @@ pub enum ViewerRequest {
         agent_id: Option<String>,
         all_estates: bool,
     },
+    /// Change our display name (the Display Name window's request).
+    SetDisplayName {
+        name: String,
+    },
+    /// Save our own profile's fields (the profile window's Save); each None is left as it is.
+    ProfileUpdate {
+        about: Option<String>,
+        first_life: Option<String>,
+        image_id: Option<Uuid>,
+        profile_url: Option<String>,
+    },
+    /// Teleport offers (lures) waiting for an answer.
+    TeleportOffers,
+    /// Accept or decline one teleport offer, as its notification's buttons do.
+    TeleportOfferRespond {
+        offer_id: u64,
+        accept: bool,
+    },
     /// Accept or decline one offer.
     InventoryOfferRespond {
         offer_id: u64,
@@ -763,6 +781,7 @@ impl ViewerRequest {
             | ViewerRequest::FloaterList
             | ViewerRequest::ObjectContents { .. }
             | ViewerRequest::InventoryOffers
+            | ViewerRequest::TeleportOffers
             | ViewerRequest::ObjectLandImpact { .. }
             | ViewerRequest::ScriptPromptList
             | ViewerRequest::ViewportCapture { .. }
@@ -857,6 +876,9 @@ impl ViewerRequest {
             | ViewerRequest::ObjectSetPermissions { .. }
             | ViewerRequest::InventoryDelete { .. }
             | ViewerRequest::InventoryOfferRespond { .. }
+            | ViewerRequest::TeleportOfferRespond { .. }
+            | ViewerRequest::SetDisplayName { .. }
+            | ViewerRequest::ProfileUpdate { .. }
             | ViewerRequest::GiveInventory { .. }
             | ViewerRequest::ObjectCopyContents { .. }
             | ViewerRequest::TaskItemRemove { .. }

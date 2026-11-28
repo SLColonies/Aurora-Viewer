@@ -948,6 +948,44 @@ impl McpRouter {
                 let resp = self.send_to_viewer(None, ViewerRequest::InventoryOffers, 5000).await?;
                 Ok(text_block(into_json(resp)))
             }
+            "set_display_name" => {
+                let name = req_str(args, "name")?.trim().to_string();
+                if name.is_empty() || name.chars().count() > 31 {
+                    return Err(McpError::InvalidParams("name: 1 to 31 characters".into()));
+                }
+                let resp = self.send_to_viewer(lease_id, ViewerRequest::SetDisplayName { name }, 10_000).await?;
+                Ok(text_block(into_json(resp)))
+            }
+            "profile_update" => {
+                let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+                let image_id = parse_opt_uuid(args, "image_id")?;
+                let resp = self
+                    .send_to_viewer(
+                        lease_id,
+                        ViewerRequest::ProfileUpdate { about: s("about"), first_life: s("first_life"), image_id, profile_url: s("profile_url") },
+                        10_000,
+                    )
+                    .await?;
+                Ok(text_block(into_json(resp)))
+            }
+            "teleport_offers" => {
+                let resp = self.send_to_viewer(None, ViewerRequest::TeleportOffers, 5000).await?;
+                Ok(text_block(into_json(resp)))
+            }
+            "teleport_offer_respond" => {
+                let offer_id = args
+                    .get("offer_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| McpError::InvalidParams("offer_id (from teleport_offers) is required".into()))?;
+                let accept = args
+                    .get("accept")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| McpError::InvalidParams("accept: true or false is required".into()))?;
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::TeleportOfferRespond { offer_id, accept }, 10_000)
+                    .await?;
+                Ok(text_block(into_json(resp)))
+            }
             "inventory_offer_respond" => {
                 let offer_id = args
                     .get("offer_id")
@@ -3187,6 +3225,52 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             name: "inventory_offers".into(),
             description: "Inventory offers waiting for an answer (an avatar's or an object's give): offer_id, from_id, item_name, asset_type, and the item_id an avatar's offer already has. Read-only.".into(),
             input_schema: json!({ "type": "object", "properties": {} }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "set_display_name".into(),
+            description: "Change the avatar's display name (as the Display Name window does; the grid allows a change about once a week). The answer comes back from the grid: read it with connection_status.display_name. Requires lease_id from control_acquire.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "name": { "type": "string" }, "lease_id": { "type": "string" } },
+                "required": ["name", "lease_id"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "profile_update".into(),
+            description: "Save the avatar's own profile fields, as the profile window's Save does: about (Second Life About text), first_life (First Life text), image_id (a texture UUID for the profile picture), profile_url. Fields left out are not changed. Requires lease_id from control_acquire.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "about": { "type": "string" },
+                    "first_life": { "type": "string" },
+                    "image_id": { "type": "string" },
+                    "profile_url": { "type": "string" },
+                    "lease_id": { "type": "string" }
+                },
+                "required": ["lease_id"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "teleport_offers".into(),
+            description: "Teleport offers (lures) waiting for an answer: offer_id, from_id, from_name, the message and where it leads. Read-only.".into(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "teleport_offer_respond".into(),
+            description: "Accept or decline one teleport offer as its notification's buttons do. Accepting teleports the avatar to the offerer (the simulator decides where it lands; the 'teleport' events say when). Requires lease_id from control_acquire.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "offer_id": { "type": "integer", "description": "from teleport_offers" },
+                    "accept": { "type": "boolean" },
+                    "lease_id": { "type": "string" }
+                },
+                "required": ["offer_id", "accept", "lease_id"]
+            }),
             in_compact_profile: true,
         },
         ToolDefinition {

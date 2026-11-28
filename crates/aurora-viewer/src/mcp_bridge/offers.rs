@@ -49,6 +49,54 @@ impl App {
         ViewerResponse::Json(json!({ "count": offers.len(), "offers": offers }))
     }
 
+    /// The teleport offers (lures) waiting for an answer.
+    pub(super) fn mcp_teleport_offers(&self) -> ViewerResponse {
+        let offers: Vec<Value> = self
+            .world
+            .notifications
+            .list
+            .iter()
+            .filter_map(|n| match &n.data {
+                Data::Lure { from, change_rating, .. } => Some(json!({
+                    "offer_id": n.id,
+                    "from_id": from.to_string(),
+                    "from_name": n.title,
+                    "message": n.body,
+                    "changes_maturity_rating": change_rating,
+                })),
+                _ => None,
+            })
+            .collect();
+        ViewerResponse::Json(json!({ "count": offers.len(), "offers": offers }))
+    }
+
+    /// Accept or decline one teleport offer as its notification's buttons do
+    /// (World::respond_notification answers it through its invitation).
+    pub(super) fn mcp_teleport_offer_respond(&mut self, id: u64, accept: bool) -> Result<ViewerResponse, McpError> {
+        let Some(n) = self.world.notifications.list.iter().find(|n| n.id == id) else {
+            return Err(McpError::InvalidParams(format!(
+                "no open teleport offer {id} (answered or expired?): list them with teleport_offers"
+            )));
+        };
+        let Data::Lure { from, .. } = &n.data else {
+            return Err(McpError::InvalidParams(format!("notification {id} is not a teleport offer")));
+        };
+        let from = *from;
+        let (commands, _) = self
+            .world
+            .respond_notification(id, if accept { Response::Accept } else { Response::Decline });
+        let sent = commands.len();
+        for command in commands {
+            self.send(command);
+        }
+        Ok(ViewerResponse::Json(json!({
+            "ok": sent > 0,
+            "accepted": accept,
+            "from_id": from.to_string(),
+            "note": if accept && sent == 0 { "nothing was sent: the offer may be refused by RLVa or already answered" } else { "" },
+        })))
+    }
+
     /// Accept or decline one offer as its card's buttons do; an accepted
     /// avatar offer is answered once the item is in inventory (not the Trash).
     pub(super) fn start_mcp_offer_respond(&mut self, id: u64, accept: bool, reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>) {

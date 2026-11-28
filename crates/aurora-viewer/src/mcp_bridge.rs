@@ -1262,12 +1262,14 @@ impl App {
                     self.world.agent.flying = true;
                 }
                 let target = Vec3::from_array(position);
-                self.autopilot = Some(crate::autopilot::AutoPilot::start(
-                    self.world.agent.position,
-                    target,
-                    false,
-                    Instant::now(),
-                ));
+                let mut pilot = crate::autopilot::AutoPilot::start(self.world.agent.position, target, false, Instant::now());
+                // AutoPilot::start assumes walking; the frame's step cancels a pilot whose flight
+                // state differs from the avatar's, so a walk asked while flying (or after
+                // allow_flying set it) was cancelled on its first frame and the avatar hovered
+                pilot.set_flying(self.world.agent.flying, self.world.agent.position);
+                self.autopilot = Some(pilot);
+                self.autopilot_stop_pending = false;
+                self.autopilot_flags = 0;
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "status": "moving",
                     "target": position,
@@ -1732,6 +1734,38 @@ impl App {
             }
             ViewerRequest::InventoryOfferRespond { offer_id, accept } => {
                 self.start_mcp_offer_respond(offer_id, accept, reply_tx);
+            }
+            ViewerRequest::SetDisplayName { name } => {
+                let me = self.world.agent_id;
+                let old = self.world.social.avatar_names.get(&me).map(|n| n.display_name.clone()).unwrap_or_default();
+                self.send(NetCommand::SetDisplayName { old: old.clone(), new: name.clone() });
+                let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
+                    "sent": true, "from": old, "to": name,
+                    "note": "the grid answers on its own: read connection_status.display_name to see it took",
+                }))));
+            }
+            ViewerRequest::ProfileUpdate { about, first_life, image_id, profile_url } => {
+                let mut data = std::collections::BTreeMap::new();
+                if let Some(v) = &about { data.insert("sl_about_text".to_string(), aurora_llsd::Llsd::from(v.clone())); }
+                if let Some(v) = &first_life { data.insert("fl_about_text".to_string(), aurora_llsd::Llsd::from(v.clone())); }
+                if let Some(v) = image_id { data.insert("sl_image_id".to_string(), aurora_llsd::Llsd::from(v)); }
+                if let Some(v) = &profile_url { data.insert("profile_url".to_string(), aurora_llsd::Llsd::from(v.clone())); }
+                if data.is_empty() {
+                    let _ = reply_tx.send(Err(McpError::InvalidParams("give at least one of about, first_life, image_id, profile_url".into())));
+                } else {
+                    let fields: Vec<String> = data.keys().cloned().collect();
+                    let me = self.world.agent_id;
+                    let cmd = self.world.save_profile(me, aurora_llsd::Llsd::from(data));
+                    self.send(cmd);
+                    let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({ "sent": true, "fields": fields }))));
+                }
+            }
+            ViewerRequest::TeleportOffers => {
+                let _ = reply_tx.send(Ok(self.mcp_teleport_offers()));
+            }
+            ViewerRequest::TeleportOfferRespond { offer_id, accept } => {
+                let resp = self.mcp_teleport_offer_respond(offer_id, accept);
+                let _ = reply_tx.send(resp);
             }
             ViewerRequest::GiveInventory { item_id, to_avatar } => {
                 let resp = self.mcp_give_inventory(item_id, to_avatar);
