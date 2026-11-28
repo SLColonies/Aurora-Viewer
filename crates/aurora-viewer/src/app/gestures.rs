@@ -25,6 +25,8 @@ pub(super) struct State {
     demo_played: bool,
     missing_items: BTreeSet<Uuid>,
     known_items: BTreeSet<Uuid>,
+    /// MCP gesture_write: gestures to make active once their save lands.
+    pending_activate: BTreeSet<Uuid>,
 }
 
 #[derive(Default)]
@@ -195,6 +197,20 @@ impl App {
                 self.world.active_gestures.clone_from(&self.gesture_state.manager.active);
             }
         }
+    }
+
+    /// MCP gesture_write: save `data` (an encoded gesture) into gesture item `item` the way the editor's Save does,
+    /// so the saved definition and asset are taken up by `gesture_saved`; `activate` makes it active once saved.
+    pub(crate) fn gesture_write_mcp(&mut self, item: Uuid, data: Vec<u8>, activate: bool) -> Result<(), String> {
+        let definition = Gesture::decode(&data).map_err(|e| e.to_string())?;
+        let description = self.world.inventory.items.get(&item).map(|it| it.desc.clone()).unwrap_or_default();
+        let request = Uuid::new_v4();
+        self.gesture_state.saves.insert(request, Save { item, definition, description, data: data.clone(), metadata: false });
+        if activate {
+            self.gesture_state.pending_activate.insert(item);
+        }
+        self.send(NetCommand::SaveInventoryContent { request, item, asset_type: 21, lua: false, data });
+        Ok(())
     }
 
     fn gesture_active(&mut self, id: Uuid, on: bool, inform: bool) {
@@ -774,6 +790,8 @@ impl App {
                 );
                 if self.gesture_state.manager.active.contains(&item) {
                     self.send(NetCommand::SetGestureActive { item, asset, active: true });
+                } else if self.gesture_state.pending_activate.remove(&item) {
+                    self.gesture_active(item, true, true);
                 }
             }
             Err(error) => {

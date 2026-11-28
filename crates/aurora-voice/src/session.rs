@@ -422,6 +422,42 @@ fn ready_now<F: std::future::Future>(fut: F) -> Option<F::Output> {
     }
 }
 
+/// Optional copy of the decoded incoming voice for a local listener (Auryn's speech-to-text). Off unless the viewer
+/// is started with `AURORA_VOICE_TAP_UDP=127.0.0.1:<port>`: then each decoded chunk (the region's mixed voice, 48 kHz)
+/// goes to that address as one UDP datagram of mono signed 16-bit little-endian samples. Loopback only; nothing is
+/// kept. A send that fails (nobody listening) is ignored.
+struct VoiceTap {
+    socket: UdpSocket,
+    to: std::net::SocketAddr,
+}
+
+fn voice_tap() -> Option<&'static VoiceTap> {
+    static TAP: std::sync::OnceLock<Option<VoiceTap>> = std::sync::OnceLock::new();
+    TAP.get_or_init(|| {
+        let to: std::net::SocketAddr = std::env::var("AURORA_VOICE_TAP_UDP").ok()?.parse().ok()?;
+        if !to.ip().is_loopback() {
+            log::warn!("voice tap: {to} is not a loopback address; tap off");
+            return None;
+        }
+        let socket = UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        log::info!("voice tap: decoded incoming voice to {to}");
+        Some(VoiceTap { socket, to })
+    })
+    .as_ref()
+}
+
+fn tap_voice(stereo: &[f32]) {
+    if let Some(tap) = voice_tap() {
+        let mut bytes = Vec::with_capacity(stereo.len());
+        for frame in stereo.chunks_exact(2) {
+            let v = ((frame[0] + frame[1]) * 0.5).clamp(-1.0, 1.0);
+            bytes.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
+        }
+        let _ = tap.socket.send_to(&bytes, tap.to);
+    }
+}
+
 /// Opus decoder state of the incoming track.
 struct Playout {
     decoder: rusty_opus::OpusDecoder,
@@ -457,7 +493,9 @@ impl Playout {
         }
         match self.decoder.decode(&packet.payload, MAX_OPUS_FRAME, &mut self.pcm) {
             Ok(n) => {
-                sink.lock().push(&self.pcm[..(n * 2).min(self.pcm.len())], 2);
+                let pcm = &self.pcm[..(n * 2).min(self.pcm.len())];
+                tap_voice(pcm);
+                sink.lock().push(pcm, 2);
             }
             Err(e) => log::debug!("voice: undecodable Opus packet: {e:?}"),
         }

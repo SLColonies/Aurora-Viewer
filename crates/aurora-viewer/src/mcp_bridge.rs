@@ -1747,6 +1747,47 @@ impl App {
                     )))
                 });
             }
+            ViewerRequest::GestureWrite { item_id, name, spec, activate } => {
+                match item_id {
+                    None => {
+                        let parent = crate::world::inventory::actions::system(&self.world.inventory, 21).unwrap_or(self.world.inventory.root);
+                        if parent.is_nil() {
+                            let _ = reply_tx.send(Err(McpError::NotInWorld));
+                        } else {
+                            self.send(NetCommand::CreateInventoryItem {
+                                parent,
+                                kind: aurora_net::inventory::operations::NewItem::Gesture,
+                                name: name.clone(),
+                                permissions: None,
+                            });
+                            let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
+                                "created": "requested", "name": name, "folder_id": parent.to_string(),
+                                "next": "inventory_search for the name, then gesture_write again with its item_id and the steps",
+                            }))));
+                        }
+                    }
+                    Some(item) => {
+                        if !crate::world::inventory::preview::can_edit(&self.world.inventory, item, self.world.god_level) {
+                            let _ = reply_tx.send(Err(McpError::PermissionDenied("gesture is not modifiable or is in the Library".into())));
+                        } else {
+                            let bytes = match gesture_from_spec(&spec).and_then(|data| {
+                                let n = data.len();
+                                self.gesture_write_mcp(item, data, activate).map(|_| n)
+                            }) {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    let _ = reply_tx.send(Err(McpError::InvalidParams(format!("gesture: {e}"))));
+                                    return;
+                                }
+                            };
+                            let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
+                                "saved": "sent", "item_id": item.to_string(), "bytes": bytes, "activate": activate,
+                                "note": "the gesture is active once the save lands and it reloads; type its trigger in chat to play it",
+                            }))));
+                        }
+                    }
+                }
+            }
             ViewerRequest::GroupLeave { group_id } => {
                 self.send(NetCommand::LeaveGroup(group_id));
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
@@ -6650,7 +6691,10 @@ impl App {
     }
 
     fn handle_mcp_voice_transmit(&mut self, transmitting: bool) -> Result<ViewerResponse, McpError> {
-        self.voice.set_transmit(transmitting);
+        // The frame's voice update re-applies talking() every frame, so set the mic toggle it reads (the toolbar's
+        // mic button), not only the session: alone, set_transmit was undone the next frame and nothing was sent.
+        self.mic_on = transmitting;
+        self.voice.set_transmit(transmitting && self.talking());
 
         Ok(ViewerResponse::Json(json!({
             "ok": true,
@@ -6806,4 +6850,37 @@ mod tests {
         assert_eq!(stand, uuid::uuid!("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f"));
         assert_ne!(wave, stand);
     }
+}
+
+/// MCP gesture_write: {trigger, replacement, steps: [{type: animation|sound|chat|wait, ...}]} -> an encoded gesture
+/// asset (LLMultiGesture v2), at most 1000 bytes as the grid takes.
+fn gesture_from_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
+    use aurora_assets::gesture::{Gesture, Step, WAIT_TIME};
+    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut g = Gesture { trigger: text(spec, "trigger"), replacement: text(spec, "replacement"), ..Default::default() };
+    for st in spec.get("steps").and_then(|s| s.as_array()).into_iter().flatten() {
+        let kind = text(st, "type");
+        let flags = st.get("flags").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
+        let asset = || {
+            st.get("asset").and_then(|a| a.as_str()).and_then(|a| Uuid::parse_str(a).ok()).ok_or_else(|| format!("{kind} step needs an asset UUID"))
+        };
+        g.steps.push(match kind.as_str() {
+            "animation" => Step::Animation { name: text(st, "name"), asset: asset()?, flags },
+            "sound" => Step::Sound { name: text(st, "name"), asset: asset()?, flags },
+            "chat" => Step::Chat { text: text(st, "text"), flags },
+            "wait" => Step::Wait {
+                seconds: st.get("seconds").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                flags: if flags == 0 { WAIT_TIME } else { flags },
+            },
+            other => return Err(format!("unknown step type {other:?}: animation, sound, chat, wait")),
+        });
+    }
+    if g.steps.is_empty() {
+        return Err("steps: at least one".into());
+    }
+    let data = g.encode().map_err(|e| e.to_string())?;
+    if data.len() > 1000 {
+        return Err(format!("{} bytes; the grid takes 1000 at most", data.len()));
+    }
+    Ok(data)
 }

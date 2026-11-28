@@ -316,6 +316,14 @@ pub enum ViewerRequest {
     GroupLeave {
         group_id: Uuid,
     },
+    /// Write a gesture: with `item_id`, save `spec` ({trigger, replacement, steps}) into that gesture item and
+    /// activate it if asked; without, create a new empty gesture item named `name` in the Gestures folder.
+    GestureWrite {
+        item_id: Option<Uuid>,
+        name: String,
+        spec: serde_json::Value,
+        activate: bool,
+    },
     /// Change our display name (the Display Name window's request).
     SetDisplayName {
         name: String,
@@ -894,6 +902,7 @@ impl ViewerRequest {
             | ViewerRequest::TeleportOfferRespond { .. }
             | ViewerRequest::SetDisplayName { .. }
             | ViewerRequest::GroupLeave { .. }
+            | ViewerRequest::GestureWrite { .. }
             | ViewerRequest::FollowAvatar { .. }
             | ViewerRequest::ProfileUpdate { .. }
             | ViewerRequest::GiveInventory { .. }

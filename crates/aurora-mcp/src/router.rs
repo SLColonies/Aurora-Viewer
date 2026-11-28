@@ -954,6 +954,18 @@ impl McpRouter {
                 let resp = self.send_to_viewer(lease_id, ViewerRequest::FollowAvatar { agent_id, follow }, 10_000).await?;
                 Ok(text_block(into_json(resp)))
             }
+            "gesture_write" => {
+                let item_id = parse_opt_uuid(args, "item_id")?;
+                let name = args.get("name").and_then(Value::as_str).unwrap_or("Auryn gesture").trim().chars().take(63).collect::<String>();
+                let activate = args.get("activate").and_then(Value::as_bool).unwrap_or(true);
+                let spec = json!({
+                    "trigger": args.get("trigger").cloned().unwrap_or(Value::Null),
+                    "replacement": args.get("replacement").cloned().unwrap_or(Value::Null),
+                    "steps": args.get("steps").cloned().unwrap_or(json!([])),
+                });
+                let resp = self.send_to_viewer(lease_id, ViewerRequest::GestureWrite { item_id, name, spec, activate }, 10_000).await?;
+                Ok(text_block(into_json(resp)))
+            }
             "group_leave" => {
                 let group_id = parse_opt_uuid(args, "group_id")?.ok_or_else(|| McpError::InvalidParams("group_id (from groups_list) is required".into()))?;
                 let resp = self.send_to_viewer(lease_id, ViewerRequest::GroupLeave { group_id }, 10_000).await?;
@@ -3252,6 +3264,20 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": { "agent_id": { "type": "string" }, "follow": { "type": "boolean" }, "lease_id": { "type": "string" } },
                 "required": ["agent_id", "lease_id"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "gesture_write".into(),
+            description: "Make a gesture in two calls. 1) Without item_id: creates an empty gesture item `name` in the Gestures folder; find its item_id with inventory_search. 2) With item_id: saves the trigger (e.g. \"/wave\"), optional replacement text and the steps, in order, and activates it (activate, default true). Steps: {type: animation, name, asset (animation asset UUID), flags (1 = stop)}, {type: sound, name, asset}, {type: chat, text}, {type: wait, seconds} (flags 2 = until animations finish). 1000 bytes at most. Requires lease_id from control_acquire.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string" }, "name": { "type": "string" }, "trigger": { "type": "string" },
+                    "replacement": { "type": "string" }, "activate": { "type": "boolean" },
+                    "steps": { "type": "array", "items": { "type": "object" } }, "lease_id": { "type": "string" }
+                },
+                "required": ["lease_id"]
             }),
             in_compact_profile: true,
         },
