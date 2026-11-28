@@ -1735,6 +1735,25 @@ impl App {
             ViewerRequest::InventoryOfferRespond { offer_id, accept } => {
                 self.start_mcp_offer_respond(offer_id, accept, reply_tx);
             }
+            ViewerRequest::FollowAvatar { agent_id, follow } => {
+                self.travel_to_avatar(agent_id, follow);
+                let following = self.world.following_avatar == Some(agent_id);
+                let moving = self.autopilot.is_some();
+                let _ = reply_tx.send(if moving {
+                    Ok(ViewerResponse::Json(json!({ "ok": true, "following": following, "agent_id": agent_id.to_string() })))
+                } else {
+                    Err(McpError::InvalidParams(format!(
+                        "could not travel to {agent_id}: not in view in this region, or the avatar is seated"
+                    )))
+                });
+            }
+            ViewerRequest::GroupLeave { group_id } => {
+                self.send(NetCommand::LeaveGroup(group_id));
+                let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
+                    "sent": true, "group_id": group_id.to_string(),
+                    "note": "the grid drops the membership on its own: read groups_list to see it gone",
+                }))));
+            }
             ViewerRequest::SetDisplayName { name } => {
                 let me = self.world.agent_id;
                 let old = self.world.social.avatar_names.get(&me).map(|n| n.display_name.clone()).unwrap_or_default();
@@ -1744,14 +1763,15 @@ impl App {
                     "note": "the grid answers on its own: read connection_status.display_name to see it took",
                 }))));
             }
-            ViewerRequest::ProfileUpdate { about, first_life, image_id, profile_url } => {
+            ViewerRequest::ProfileUpdate { about, first_life, image_id, first_life_image_id, profile_url } => {
                 let mut data = std::collections::BTreeMap::new();
                 if let Some(v) = &about { data.insert("sl_about_text".to_string(), aurora_llsd::Llsd::from(v.clone())); }
                 if let Some(v) = &first_life { data.insert("fl_about_text".to_string(), aurora_llsd::Llsd::from(v.clone())); }
                 if let Some(v) = image_id { data.insert("sl_image_id".to_string(), aurora_llsd::Llsd::from(v)); }
+                if let Some(v) = first_life_image_id { data.insert("fl_image_id".to_string(), aurora_llsd::Llsd::from(v)); }
                 if let Some(v) = &profile_url { data.insert("profile_url".to_string(), aurora_llsd::Llsd::from(v.clone())); }
                 if data.is_empty() {
-                    let _ = reply_tx.send(Err(McpError::InvalidParams("give at least one of about, first_life, image_id, profile_url".into())));
+                    let _ = reply_tx.send(Err(McpError::InvalidParams("give at least one of about, first_life, image_id, first_life_image_id, profile_url".into())));
                 } else {
                     let fields: Vec<String> = data.keys().cloned().collect();
                     let me = self.world.agent_id;
@@ -1975,8 +1995,12 @@ impl App {
                 choice,
                 include_textures,
                 entry_ids,
+                rig_skin,
+                rig_joints,
+                rig_lock_scale,
             } => {
-                let resp = self.handle_mcp_asset_upload(&action, paths, choice.as_deref(), include_textures, entry_ids);
+                let rig = (rig_skin, rig_joints, rig_lock_scale);
+                let resp = self.handle_mcp_asset_upload(&action, paths, choice.as_deref(), include_textures, entry_ids, rig);
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::InventoryRezObject { item_id, position, select } => {
@@ -4191,7 +4215,16 @@ impl App {
         choice_str: Option<&str>,
         include_textures: Option<bool>,
         entry_ids: Vec<String>,
+        rig: (Option<bool>, Option<bool>, Option<bool>),
     ) -> Result<ViewerResponse, McpError> {
+        // a rigged mesh's options, applied as the mesh panel applies them: joints need skin, lock scale needs joints
+        let apply_rig = |o: &mut crate::imports::mesh::Options| {
+            if let Some(v) = rig.0 { o.skin = v; }
+            if let Some(v) = rig.1 { o.joints = v; }
+            if let Some(v) = rig.2 { o.lock_scale = v; }
+            if !o.skin { o.joints = false; }
+            if !o.joints { o.lock_scale = false; }
+        };
         let act = action.trim().to_ascii_lowercase();
         let wanted: Vec<Uuid> = entry_ids.iter().filter_map(|s| Uuid::parse_str(s.trim()).ok()).collect();
         if wanted.len() != entry_ids.len() {
@@ -4264,6 +4297,7 @@ impl App {
                     }
                     if let Some(crate::imports::Source::Mesh(draft)) = &mut entry.source {
                         draft.options.textures = inc_tex;
+                        apply_rig(&mut draft.options);
                         ids.push(entry.id);
                     }
                 }
@@ -4295,6 +4329,13 @@ impl App {
                     for entry in &mut self.imports.entries {
                         if let Some(crate::imports::Source::Mesh(draft)) = &mut entry.source {
                             draft.options.textures = inc_tex;
+                        }
+                    }
+                }
+                if rig != (None, None, None) {
+                    for entry in &mut self.imports.entries {
+                        if let Some(crate::imports::Source::Mesh(draft)) = &mut entry.source {
+                            apply_rig(&mut draft.options);
                         }
                     }
                 }
@@ -4739,6 +4780,10 @@ impl App {
                 }
                 obj.insert("scale".into(), json!(draft.options.scale));
                 obj.insert("include_textures".into(), json!(draft.options.textures));
+                obj.insert(
+                    "rig".into(),
+                    json!({ "skin": draft.options.skin, "joints": draft.options.joints, "lock_scale": draft.options.lock_scale }),
+                );
                 obj.insert("warnings".into(), json!(draft.scene.warnings));
                 if let Some(quote) = &draft.quote {
                     obj.insert(
@@ -4965,9 +5010,9 @@ impl App {
         } else if p.ends_with("/blender_live/stop") {
             let _ = self.handle_mcp_livemesh_control("stop", None)?;
         } else if p.ends_with("/calculate_fees") {
-            let _ = self.handle_mcp_asset_upload("quote", Vec::new(), None, None, Vec::new())?;
+            let _ = self.handle_mcp_asset_upload("quote", Vec::new(), None, None, Vec::new(), (None, None, None))?;
         } else if p.ends_with("/local_mesh/import") {
-            let _ = self.handle_mcp_asset_upload("upload", Vec::new(), None, None, Vec::new())?;
+            let _ = self.handle_mcp_asset_upload("upload", Vec::new(), None, None, Vec::new(), (None, None, None))?;
         } else if p.ends_with("/local_mesh/cancel") {
             self.imports.cancel_remaining();
         } else if let Some(floater_name) = p.strip_prefix("/main_view/floaters/")
@@ -5008,7 +5053,7 @@ impl App {
         if (path.contains("local_mesh") || path.contains("import"))
             && let Some(choice_str) = value.as_str()
         {
-            let _ = self.handle_mcp_asset_upload("status", Vec::new(), Some(choice_str), None, Vec::new());
+            let _ = self.handle_mcp_asset_upload("status", Vec::new(), Some(choice_str), None, Vec::new(), (None, None, None));
         }
         Ok(ViewerResponse::Json(json!({
             "ok": true,

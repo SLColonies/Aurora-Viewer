@@ -307,6 +307,15 @@ pub enum ViewerRequest {
         agent_id: Option<String>,
         all_estates: bool,
     },
+    /// Follow an avatar (the context menu's Follow), or walk to it once.
+    FollowAvatar {
+        agent_id: Uuid,
+        follow: bool,
+    },
+    /// Leave a group (the group list's Leave).
+    GroupLeave {
+        group_id: Uuid,
+    },
     /// Change our display name (the Display Name window's request).
     SetDisplayName {
         name: String,
@@ -316,6 +325,7 @@ pub enum ViewerRequest {
         about: Option<String>,
         first_life: Option<String>,
         image_id: Option<Uuid>,
+        first_life_image_id: Option<Uuid>,
         profile_url: Option<String>,
     },
     /// Teleport offers (lures) waiting for an answer.
@@ -486,6 +496,11 @@ pub enum ViewerRequest {
         include_textures: Option<bool>,
         /// clear / upload: only these importer entries (status lists their ids)
         entry_ids: Vec<String>,
+        /// quote / upload: a rigged mesh's options, as the mesh panel's checkboxes
+        /// (Include skin weight, Include joint positions, Lock scale if joint position defined)
+        rig_skin: Option<bool>,
+        rig_joints: Option<bool>,
+        rig_lock_scale: Option<bool>,
     },
     InventoryRezObject {
         item_id: Uuid,
@@ -878,6 +893,8 @@ impl ViewerRequest {
             | ViewerRequest::InventoryOfferRespond { .. }
             | ViewerRequest::TeleportOfferRespond { .. }
             | ViewerRequest::SetDisplayName { .. }
+            | ViewerRequest::GroupLeave { .. }
+            | ViewerRequest::FollowAvatar { .. }
             | ViewerRequest::ProfileUpdate { .. }
             | ViewerRequest::GiveInventory { .. }
             | ViewerRequest::ObjectCopyContents { .. }

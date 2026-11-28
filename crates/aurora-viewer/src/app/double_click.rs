@@ -198,7 +198,7 @@ impl App {
         self.send(NetCommand::SetAlwaysRun(run));
     }
 
-    pub(super) fn travel_to_avatar(&mut self, id: uuid::Uuid, follow: bool) {
+    pub(crate) fn travel_to_avatar(&mut self, id: uuid::Uuid, follow: bool) {
         let agent = &self.world.agent;
         if !self.in_world() || self.native_anchor.blocks_walk(agent.seated, agent.ground_sit) {
             return;

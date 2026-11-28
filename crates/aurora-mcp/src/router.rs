@@ -948,6 +948,17 @@ impl McpRouter {
                 let resp = self.send_to_viewer(None, ViewerRequest::InventoryOffers, 5000).await?;
                 Ok(text_block(into_json(resp)))
             }
+            "follow_avatar" => {
+                let agent_id = parse_opt_uuid(args, "agent_id")?.ok_or_else(|| McpError::InvalidParams("agent_id is required".into()))?;
+                let follow = args.get("follow").and_then(Value::as_bool).unwrap_or(true);
+                let resp = self.send_to_viewer(lease_id, ViewerRequest::FollowAvatar { agent_id, follow }, 10_000).await?;
+                Ok(text_block(into_json(resp)))
+            }
+            "group_leave" => {
+                let group_id = parse_opt_uuid(args, "group_id")?.ok_or_else(|| McpError::InvalidParams("group_id (from groups_list) is required".into()))?;
+                let resp = self.send_to_viewer(lease_id, ViewerRequest::GroupLeave { group_id }, 10_000).await?;
+                Ok(text_block(into_json(resp)))
+            }
             "set_display_name" => {
                 let name = req_str(args, "name")?.trim().to_string();
                 if name.is_empty() || name.chars().count() > 31 {
@@ -959,10 +970,11 @@ impl McpRouter {
             "profile_update" => {
                 let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
                 let image_id = parse_opt_uuid(args, "image_id")?;
+                let first_life_image_id = parse_opt_uuid(args, "first_life_image_id")?;
                 let resp = self
                     .send_to_viewer(
                         lease_id,
-                        ViewerRequest::ProfileUpdate { about: s("about"), first_life: s("first_life"), image_id, profile_url: s("profile_url") },
+                        ViewerRequest::ProfileUpdate { about: s("about"), first_life: s("first_life"), image_id, first_life_image_id, profile_url: s("profile_url") },
                         10_000,
                     )
                     .await?;
@@ -1507,6 +1519,9 @@ impl McpRouter {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 let include_textures = args.get("include_textures").and_then(Value::as_bool);
+                let rig = args.get("rig");
+                let rig_flag = |k: &str| rig.and_then(|r| r.get(k)).and_then(Value::as_bool);
+                let (rig_skin, rig_joints, rig_lock_scale) = (rig_flag("skin"), rig_flag("joints"), rig_flag("lock_scale"));
                 let entry_ids: Vec<String> = args
                     .get("entry_ids")
                     .and_then(Value::as_array)
@@ -1521,6 +1536,9 @@ impl McpRouter {
                             choice,
                             include_textures,
                             entry_ids,
+                            rig_skin,
+                            rig_joints,
+                            rig_lock_scale,
                         },
                         25_000,
                     )
@@ -3228,6 +3246,26 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             in_compact_profile: true,
         },
         ToolDefinition {
+            name: "follow_avatar".into(),
+            description: "Follow an avatar in this region as the context menu's Follow does (follow true, the default: keeps after it, walking or flying, until nav_move_and_teleport stop), or walk to it once (follow false). The avatar must be in view in this region. Requires lease_id from control_acquire.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "agent_id": { "type": "string" }, "follow": { "type": "boolean" }, "lease_id": { "type": "string" } },
+                "required": ["agent_id", "lease_id"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "group_leave".into(),
+            description: "Leave one group, as the group list's Leave does. Read groups_list afterwards to see it gone. Requires lease_id from control_acquire.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "group_id": { "type": "string", "description": "from groups_list" }, "lease_id": { "type": "string" } },
+                "required": ["group_id", "lease_id"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
             name: "set_display_name".into(),
             description: "Change the avatar's display name (as the Display Name window does; the grid allows a change about once a week). The answer comes back from the grid: read it with connection_status.display_name. Requires lease_id from control_acquire.".into(),
             input_schema: json!({
@@ -3239,13 +3277,14 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "profile_update".into(),
-            description: "Save the avatar's own profile fields, as the profile window's Save does: about (Second Life About text), first_life (First Life text), image_id (a texture UUID for the profile picture), profile_url. Fields left out are not changed. Requires lease_id from control_acquire.".into(),
+            description: "Save the avatar's own profile fields, as the profile window's Save does: about (Second Life About text), first_life (First Life text), image_id (a texture UUID for the profile picture), first_life_image_id (the First Life picture; the null UUID removes it), profile_url. Fields left out are not changed. Requires lease_id from control_acquire.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "about": { "type": "string" },
                     "first_life": { "type": "string" },
                     "image_id": { "type": "string" },
+                    "first_life_image_id": { "type": "string", "description": "a texture UUID for the First Life picture; the null UUID 00000000-0000-0000-0000-000000000000 removes it" },
                     "profile_url": { "type": "string" },
                     "lease_id": { "type": "string" }
                 },
@@ -3627,7 +3666,12 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                         "enum": ["mesh", "texture", "sound", "animation", "material", "bulk", "local"]
                     },
                     "include_textures": { "type": "boolean", "default": true },
-                    "entry_ids": { "type": "array", "items": { "type": "string" }, "description": "clear / upload / quote: only these entries (ids from status); upload deselects every other entry" }
+                    "entry_ids": { "type": "array", "items": { "type": "string" }, "description": "clear / upload / quote: only these entries (ids from status); upload deselects every other entry" },
+                    "rig": {
+                        "type": "object",
+                        "description": "quote / upload, a rigged mesh: the mesh panel's checkboxes. skin = Include skin weight, joints = Include joint positions (needs skin), lock_scale = Lock scale if joint position defined (needs joints). Set them at quote so the fee is for what is sent; status reports them back.",
+                        "properties": { "skin": { "type": "boolean" }, "joints": { "type": "boolean" }, "lock_scale": { "type": "boolean" } }
+                    }
                 }
             }),
             in_compact_profile: false,
