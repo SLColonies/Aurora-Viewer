@@ -16,6 +16,8 @@ mod estate_access;
 mod land_impact;
 #[path = "mcp_bridge/offers.rs"]
 mod offers;
+#[path = "mcp_bridge/comms.rs"]
+mod comms;
 use aurora_mcp::{
     AppearanceOperation, BoneTransform, CameraCommand, CaptureBufferType, ChatKind, FRAME_BUDGET_MICROS, LinksetDataStore, LsdOperation,
     McpError, McpRequestEnvelope, McpServerHandle, PrimTransformSpec, RawCapturedFrame, RollbackAction, ViewerRequest, ViewerResponse,
@@ -250,6 +252,7 @@ pub struct McpBridge {
     pending_contents: VecDeque<contents::PendingContents>,
     pending_takes: VecDeque<PendingTake>,
     pending_trash: VecDeque<inv_tools::PendingTrash>,
+    pending_inventory: VecDeque<inv_tools::PendingInventory>,
     pending_radar: VecDeque<PendingRadar>,
     pending_offers: VecDeque<offers::PendingOffer>,
     pending_costs: VecDeque<land_impact::PendingCost>,
@@ -783,6 +786,7 @@ impl App {
         // 2a. Object contents requests (mcp_bridge/contents.rs)
         self.poll_mcp_contents();
         self.poll_mcp_inventory_delete();
+        self.poll_mcp_inventory_edits();
         self.poll_mcp_offers();
         self.poll_mcp_land_impact();
         let scans = std::mem::take(&mut self.mcp_bridge.pending_radar);
@@ -1152,105 +1156,22 @@ impl App {
                     });
                 }
             }
-            ViewerRequest::CommsReadHistory { channel_filter, limit } => {
-                let filter = channel_filter.unwrap_or_else(|| "all".to_string()).to_ascii_lowercase();
-                let mut entries = Vec::new();
-                if filter == "all" || filter == "local" || filter == "script" || filter == "nearby" {
-                    for line in self.world.chat.iter().rev() {
-                        let kind_str = match line.kind {
-                            crate::world::ChatKind::Local(_) | crate::world::ChatKind::Own(_) => "local",
-                            crate::world::ChatKind::Object(_) | crate::world::ChatKind::ObjectIm => "script",
-                            crate::world::ChatKind::Im => "im",
-                            crate::world::ChatKind::System => "system",
-                            _ => "other",
-                        };
-                        if filter != "all" && !(filter == "nearby" && kind_str == "local") && filter != kind_str {
-                            continue;
-                        }
-                        entries.push(json!({
-                            "kind": kind_str,
-                            "from": line.from,
-                            "source_id": line.source.to_string(),
-                            "text": line.text,
-                        }));
-                        if entries.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-                if (filter == "all" || filter == "script") && entries.len() < limit {
-                    for line in self.world.script_debug.lines.iter().rev() {
-                        entries.push(json!({
-                            "kind": "script_debug",
-                            "from": line.from,
-                            "source_id": line.source.to_string(),
-                            "text": line.text,
-                        }));
-                        if entries.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-                if (filter == "all" || filter == "im") && entries.len() < limit {
-                    for session in &self.world.social.ims {
-                        for line in session.lines.iter().rev() {
-                            entries.push(json!({
-                                "kind": "im",
-                                "session_with": session.other.to_string(),
-                                "from": line.from,
-                                "text": line.text,
-                            }));
-                            if entries.len() >= limit {
-                                break;
-                            }
-                        }
-                        if entries.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-                let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
-                    "count": entries.len(),
-                    "messages": entries,
-                }))));
+            ViewerRequest::CommsReadHistory { channel_filter, limit, since } => {
+                let resp = self.handle_mcp_comms_read_history(channel_filter, limit, since);
+                let _ = reply_tx.send(resp);
+            }
+            ViewerRequest::ImSessionsList => {
+                let _ = reply_tx.send(Ok(ViewerResponse::Json(self.mcp_im_sessions())));
             }
             ViewerRequest::CommsSend {
                 message,
                 channel,
                 chat_type,
                 target_uuid,
+                session_id,
             } => {
-                if let Some(target) = target_uuid {
-                    self.world.own_im(target, &message);
-                    self.send(NetCommand::SendIm {
-                        to: target,
-                        message: message.clone(),
-                    });
-                    let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
-                        "sent": true,
-                        "mode": "im",
-                        "target_uuid": target.to_string(),
-                        "message": message,
-                    }))));
-                } else {
-                    let ct = match chat_type {
-                        ChatKind::Whisper => aurora_net::ChatType::Whisper,
-                        ChatKind::Normal => aurora_net::ChatType::Normal,
-                        ChatKind::Shout => aurora_net::ChatType::Shout,
-                    };
-                    self.send(NetCommand::Chat {
-                        message: message.clone(),
-                        channel,
-                        chat_type: ct,
-                    });
-                    let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
-                        "sent": true,
-                        "mode": "chat",
-                        "channel": channel,
-                        "chat_type": format!("{ct:?}"),
-                        "message": message,
-                    }))));
-                }
+                let resp = self.handle_mcp_comms_send(message, channel, chat_type, target_uuid, session_id);
+                let _ = reply_tx.send(resp);
             }
             ViewerRequest::NavWalkTo {
                 position,
@@ -1843,6 +1764,15 @@ impl App {
             }
             ViewerRequest::InventoryDelete { item_ids } => {
                 self.start_mcp_inventory_delete(item_ids, reply_tx);
+            }
+            ViewerRequest::InventoryToMarketplace { id, copy } => {
+                self.start_mcp_inventory_to_marketplace(id, copy, reply_tx);
+            }
+            ViewerRequest::InventoryMove { ids, folder } => {
+                self.start_mcp_inventory_move(ids, folder, reply_tx);
+            }
+            ViewerRequest::InventoryCreateFolder { name, parent } => {
+                self.start_mcp_inventory_create_folder(name, parent, reply_tx);
             }
             ViewerRequest::InventorySearch {
                 folder_id,
@@ -4139,6 +4069,7 @@ impl App {
             ("local_mesh", self.imports.open),
             ("blender_live", self.blender_live.open),
             ("poser", self.ik_editor.open),
+            ("marketplace_listings", self.listings_ui.open),
         ];
         entries
             .into_iter()
@@ -4175,6 +4106,14 @@ impl App {
             "local_mesh" | "imports" => self.imports.open = open,
             "blender_live" => self.blender_live.open = open,
             "poser" => self.ik_editor.open = open,
+            // Me > Marketplace listings (LLFloaterMarketplaceListings::onOpen asks the merchant status)
+            "marketplace_listings" | "marketplace" | "listings" => {
+                if open {
+                    self.open_marketplace_listings();
+                } else {
+                    self.listings_ui.open = false;
+                }
+            }
             other => {
                 return Err(McpError::InvalidParams(format!(
                     "Unknown floater '{other}'. Call floater_list to inspect valid names."

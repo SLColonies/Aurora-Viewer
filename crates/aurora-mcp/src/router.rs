@@ -348,10 +348,24 @@ impl McpRouter {
 
             "comms_read_history" => {
                 let channel_filter = args.get("channel_filter").and_then(Value::as_str).map(str::to_owned);
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 2000) as usize;
+                let since = args.get("since").and_then(Value::as_f64);
                 let resp = self
-                    .send_to_viewer(None, ViewerRequest::CommsReadHistory { channel_filter, limit }, 5000)
+                    .send_to_viewer(
+                        None,
+                        ViewerRequest::CommsReadHistory {
+                            channel_filter,
+                            limit,
+                            since,
+                        },
+                        5000,
+                    )
                     .await?;
+                Ok(text_block(into_json(resp)))
+            }
+
+            "im_sessions_list" => {
+                let resp = self.send_to_viewer(None, ViewerRequest::ImSessionsList, 5000).await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -370,6 +384,10 @@ impl McpRouter {
                     _ => ChatKind::Normal,
                 };
                 let target_uuid = parse_opt_uuid(args, "target_uuid")?;
+                let session_id = parse_opt_uuid(args, "session_id")?;
+                if target_uuid.is_some() && session_id.is_some() {
+                    return Err(McpError::InvalidParams("give target_uuid or session_id, not both".into()));
+                }
                 let resp = self
                     .send_to_viewer(
                         lease_id,
@@ -378,6 +396,7 @@ impl McpRouter {
                             channel,
                             chat_type,
                             target_uuid,
+                            session_id,
                         },
                         5000,
                     )
@@ -1050,6 +1069,57 @@ impl McpRouter {
                 };
                 let resp = self
                     .send_to_viewer(lease_id, ViewerRequest::InventoryDelete { item_ids: ids }, 20_000)
+                    .await?;
+                Ok(text_block(into_json(resp)))
+            }
+            "inventory_to_marketplace" => {
+                let item = parse_opt_uuid(args, "item_id")?;
+                let folder = parse_opt_uuid(args, "folder_id")?;
+                let id = match (item, folder) {
+                    (Some(id), None) | (None, Some(id)) => id,
+                    (Some(_), Some(_)) => return Err(McpError::InvalidParams("give item_id or folder_id, not both".into())),
+                    (None, None) => return Err(McpError::InvalidParams("give item_id or folder_id".into())),
+                };
+                let copy = match args.get("mode").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
+                    Some("copy") => true,
+                    Some("move") => false,
+                    _ => return Err(McpError::InvalidParams("mode must be \"copy\" or \"move\"".into())),
+                };
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::InventoryToMarketplace { id, copy }, 25_000)
+                    .await?;
+                Ok(text_block(into_json(resp)))
+            }
+            "inventory_move" => {
+                let ids: Vec<Uuid> = match args.get("ids").or_else(|| args.get("item_ids")).or_else(|| args.get("item_id")) {
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .and_then(|s| Uuid::parse_str(s).ok())
+                                .ok_or_else(|| McpError::InvalidParams("ids must be UUIDs".into()))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    Some(Value::String(s)) => {
+                        vec![Uuid::parse_str(s).map_err(|_| McpError::InvalidParams("item_id must be a UUID".into()))?]
+                    }
+                    _ => return Err(McpError::InvalidParams("give ids (an array of item or folder UUIDs)".into())),
+                };
+                if ids.is_empty() {
+                    return Err(McpError::InvalidParams("ids is empty".into()));
+                }
+                let folder = parse_opt_uuid(args, "folder_id")?
+                    .ok_or_else(|| McpError::InvalidParams("folder_id (the destination folder) is required".into()))?;
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::InventoryMove { ids, folder }, 20_000)
+                    .await?;
+                Ok(text_block(into_json(resp)))
+            }
+            "inventory_create_folder" => {
+                let name = req_str(args, "name")?;
+                let parent = parse_opt_uuid(args, "parent_id")?;
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::InventoryCreateFolder { name, parent }, 20_000)
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -2764,30 +2834,38 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "comms_read_history".into(),
-            description: "Read recent Local Chat, Group Chat, IM, and Simulator Notice/Dialog entries from the 200-entry ring buffer.".into(),
+            description: "Read recent Local Chat, script, Group Chat, conference and IM entries, newest first. Each stream keeps its own 2000 lines, so a busy nearby chat never pushes IMs out; with channel_filter \"all\" the streams are merged by time. IM entries carry session_id, session_kind (im, group, conference) and session_name. Use `since` (Unix seconds, the `time` of the last entry you read) to read only what is new.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "channel_filter": { "type": "string" },
-                    "limit": { "type": "integer", "default": 50, "maximum": 200 }
+                    "channel_filter": { "type": "string", "enum": ["all", "local", "nearby", "script", "im", "system"], "default": "all" },
+                    "limit": { "type": "integer", "default": 50, "maximum": 2000 },
+                    "since": { "type": "number", "description": "Only entries after this time (Unix seconds)" }
                 }
             }),
             in_compact_profile: false,
         },
         ToolDefinition {
             name: "comms_send".into(),
-            description: "Send Local Chat (channel 0), scripted object/HUD channel messages (positive/negative channels), or instant messages.".into(),
+            description: "Send Local Chat (channel 0), scripted object/HUD channel messages (positive/negative channels), an instant message to a resident (target_uuid), or a line into an open conversation (session_id: a group chat, an ad-hoc conference or a 1:1 IM, from im_sessions_list). Requires an active automation lease.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "message": { "type": "string" },
                     "channel": { "type": "integer", "default": 0 },
                     "chat_type": { "type": "string", "enum": ["whisper", "normal", "shout"], "default": "normal" },
-                    "target_uuid": { "type": "string" }
+                    "target_uuid": { "type": "string", "description": "A resident's key: start or continue the 1:1 IM with them" },
+                    "session_id": { "type": "string", "description": "An open conversation's session id (im_sessions_list): post into that group chat, conference or IM" }
                 },
                 "required": ["message"]
             }),
             in_compact_profile: false,
+        },
+        ToolDefinition {
+            name: "im_sessions_list".into(),
+            description: "List the open conversations: 1:1 IMs, group chats and ad-hoc conferences, each with its session_id (for comms_send), kind, name, participants, unread count and last line.".into(),
+            input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            in_compact_profile: true,
         },
         ToolDefinition {
             name: "nav_move_and_teleport".into(),
@@ -3147,7 +3225,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "floater_open".into(),
-            description: "Open or close a named viewer panel/floater directly via internal state.".into(),
+            description: "Open or close a named viewer panel/floater directly via internal state (floater_list gives the names, e.g. inventory, chat, marketplace_listings for Me > Marketplace listings).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -3383,6 +3461,46 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     "item_ids": { "type": "array", "items": { "type": "string" }, "description": "inventory item UUIDs (inventory_search finds them)" }
                 },
                 "required": ["item_ids"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "inventory_to_marketplace".into(),
+            description: "The inventory menu's \"Copy to Marketplace Listings\" / \"Move to Marketplace Listings\" for one item or folder: it becomes a new listing folder in Marketplace Listings (stock folders for no-copy items, as the viewer does). Nothing is listed or published. Answers with the listing folder's id and name once it shows in the inventory. Needs merchant status (open floater marketplace_listings first). Requires an active automation lease.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string", "description": "An inventory item's UUID" },
+                    "folder_id": { "type": "string", "description": "Or an inventory folder's UUID" },
+                    "mode": { "type": "string", "enum": ["copy", "move"] }
+                },
+                "required": ["mode"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "inventory_move".into(),
+            description: "Move inventory items or folders into a folder, as dragging them there in the inventory window does, and answer once their parent is that folder. Worn, Library and protected system items are refused. Requires an active automation lease.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "ids": { "type": "array", "items": { "type": "string" }, "description": "item or folder UUIDs" },
+                    "folder_id": { "type": "string", "description": "the destination folder's UUID" }
+                },
+                "required": ["ids", "folder_id"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "inventory_create_folder".into(),
+            description: "Create a folder in your inventory (the inventory menu's New Folder) and answer with its id once it shows. Requires an active automation lease.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "parent_id": { "type": "string", "description": "the parent folder's UUID (default: the inventory root)" }
+                },
+                "required": ["name"]
             }),
             in_compact_profile: true,
         },
@@ -4450,6 +4568,9 @@ const REQUIRES_LEASE_TOOLS: &[&str] = &[
     "voice_transmit",
     "typing_set",
     "comms_send",
+    "inventory_to_marketplace",
+    "inventory_move",
+    "inventory_create_folder",
 ];
 
 const CONDITIONAL_LEASE_TOOLS: &[&str] = &["viewer_call", "livemesh_control", "asset_upload"];
@@ -4524,7 +4645,7 @@ mod tests {
     #[test]
     fn mcp_router_exposes_legacy_and_aurora_tools() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 127, "expected 127 total tools (43 Legacy + 84 Aurora-native)");
+        assert_eq!(defs.len(), 139, "expected 139 total tools (43 Legacy + 96 Aurora-native)");
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         // Verify all 43 Legacy Viewer compatibility tools
         for legacy in [
@@ -4583,6 +4704,10 @@ mod tests {
             "radar_scan_objects",
             "comms_read_history",
             "comms_send",
+            "im_sessions_list",
+            "inventory_to_marketplace",
+            "inventory_move",
+            "inventory_create_folder",
             "nav_move_and_teleport",
             "rlva_execute",
             "settings_query",

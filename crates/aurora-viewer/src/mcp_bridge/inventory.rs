@@ -156,3 +156,317 @@ impl App {
         }
     }
 }
+
+/// How long an inventory edit (a move, a new folder, a listing) may take to show.
+const EDIT_DEADLINE: Duration = Duration::from_secs(20);
+/// After the window's mutation ended, how long its result may still take to arrive.
+const EDIT_SETTLE: Duration = Duration::from_secs(3);
+
+/// An inventory edit sent as the inventory window sends it, answered once the
+/// inventory shows it.
+pub(in crate::app) struct PendingInventory {
+    what: &'static str,
+    /// Each id must have exactly this parent.
+    parents: Vec<(Uuid, Uuid)>,
+    /// Each id must exist somewhere under this folder.
+    under: Vec<(Uuid, Uuid)>,
+    /// The folder the answer is about (the new folder, the listing, the destination).
+    folder: Uuid,
+    request: Option<Uuid>,
+    ended: Option<Instant>,
+    started: Instant,
+    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    extra: Value,
+}
+
+impl App {
+    /// Send a mutation through the inventory window's own path (the listings
+    /// guard, then the edit), with its read-back queued. Refused while another
+    /// inventory edit is in flight, as the window refuses it.
+    fn submit_mcp_inventory_edit(&mut self, change: aurora_net::inventory::operations::Mutation, mut pending: PendingInventory) {
+        if self.inventory_ui.pending.is_some() {
+            let _ = pending.reply_tx.send(Err(McpError::Internal(
+                "another inventory change is still in flight: try again in a few seconds".into(),
+            )));
+            return;
+        }
+        self.edit_inventory(change, false);
+        let Some(request) = self.inventory_ui.pending else {
+            let message = std::mem::take(&mut self.inventory_ui.message);
+            let _ = pending.reply_tx.send(Err(McpError::Internal(if message.is_empty() {
+                "the change was not sent (a Marketplace listings question may be waiting in its window)".into()
+            } else {
+                message
+            })));
+            return;
+        };
+        pending.request = Some(request);
+        self.mcp_bridge.pending_inventory.push_back(pending);
+    }
+
+    fn inventory_folder_json(&self, folder: Uuid) -> Value {
+        let inv = &self.world.inventory;
+        let f = inv.folders.get(&folder);
+        json!({
+            "id": folder.to_string(),
+            "name": f.map(|f| f.info.name.clone()),
+            "path": self.inventory_folder_path(folder),
+            "folders": f.map(|f| f.children.len()),
+            "items": f.map(|f| f.items.len()),
+        })
+    }
+
+    pub(super) fn poll_mcp_inventory_edits(&mut self) {
+        let now = Instant::now();
+        let pending = std::mem::take(&mut self.mcp_bridge.pending_inventory);
+        for mut p in pending {
+            let inv = &self.world.inventory;
+            let done = p.parents.iter().all(|(id, parent)| rules::parent(inv, *id) == Some(*parent))
+                && p.under.iter().all(|(id, folder)| rules::under(inv, *id, *folder));
+            if p.ended.is_none() && self.inventory_ui.pending != p.request {
+                p.ended = Some(now);
+            }
+            if done {
+                let mut answer = json!({
+                    "ok": true,
+                    "verified": true,
+                    "action": p.what,
+                    "folder": self.inventory_folder_json(p.folder),
+                });
+                if let (Some(a), Some(extra)) = (answer.as_object_mut(), p.extra.as_object()) {
+                    a.extend(extra.clone());
+                }
+                let _ = p.reply_tx.send(Ok(ViewerResponse::Json(answer)));
+            } else if now.duration_since(p.started) > EDIT_DEADLINE || p.ended.is_some_and(|t| now.duration_since(t) > EDIT_SETTLE) {
+                let message = self.inventory_ui.message.clone();
+                let _ = p.reply_tx.send(Err(McpError::Internal(format!(
+                    "{}: sent, but the inventory never showed it{}",
+                    p.what,
+                    if message.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({message})")
+                    }
+                ))));
+            } else {
+                self.mcp_bridge.pending_inventory.push_back(p);
+            }
+        }
+    }
+
+    /// inventory_to_marketplace: the inventory menu's "Copy / Move to
+    /// Marketplace Listings" (`rules::marketplace`, the same plan the menu
+    /// submits): a new listing folder, nothing listed.
+    pub(super) fn start_mcp_inventory_to_marketplace(
+        &mut self,
+        id: Uuid,
+        copy: bool,
+        reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    ) {
+        use aurora_net::inventory::operations::Operation;
+        let inv = &self.world.inventory;
+        let is_folder = inv.folders.contains_key(&id);
+        if !is_folder && !inv.items.contains_key(&id) {
+            let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
+                "no item or folder {id} in your inventory (inventory_search finds items, inventory_browse folders)"
+            ))));
+            return;
+        }
+        if rules::library(inv, id) {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("it is in the Library".into())));
+            return;
+        }
+        if !self.inventory_ui.merchant {
+            // the menu greys these out until the merchant status is known
+            if self.listings_ui.data.initialize() {
+                self.send(NetCommand::RequestMerchantStatus);
+            }
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "not known as a merchant yet: open floater marketplace_listings, let it load, then try again".into(),
+            )));
+            return;
+        }
+        let worn: HashSet<Uuid> = crate::ui::appearance::items::worn_labels(&self.world).into_keys().collect();
+        let change = match rules::marketplace(inv, &[id], copy, &self.settings.inventory.protected, &worn) {
+            Ok(change) => change,
+            Err(reason) => {
+                let _ = reply_tx.send(Err(McpError::InvalidParams(reason)));
+                return;
+            }
+        };
+        let root = rules::system(inv, 53).or_else(|| {
+            change.operations.iter().find_map(|op| match op {
+                Operation::Folder { id, type_default: 53, .. } => Some(*id),
+                _ => None,
+            })
+        });
+        let listing = root.and_then(|root| {
+            change.operations.iter().find_map(|op| match op {
+                Operation::Folder { id, parent, .. } if *parent == root => Some(*id),
+                _ => None,
+            })
+        });
+        let (Some(root), Some(listing)) = (root, listing) else {
+            let _ = reply_tx.send(Err(McpError::Internal("the plan made no listing folder".into())));
+            return;
+        };
+        let name = rules::name(inv, id);
+        let mut under = Vec::new();
+        if !copy {
+            under.push((id, listing));
+        }
+        let pending = PendingInventory {
+            what: if copy {
+                "copied to Marketplace Listings"
+            } else {
+                "moved to Marketplace Listings"
+            },
+            parents: vec![(listing, root)],
+            under,
+            folder: listing,
+            request: None,
+            ended: None,
+            started: Instant::now(),
+            reply_tx,
+            extra: json!({
+                "source_id": id.to_string(),
+                "source_name": name,
+                "source_kind": if is_folder { "folder" } else { "item" },
+                "mode": if copy { "copy" } else { "move" },
+                "listing_folder_id": listing.to_string(),
+                "marketplace_listings_id": root.to_string(),
+                "note": "a listing folder only: nothing is listed until it is associated and listed in the Marketplace listings window",
+            }),
+        };
+        self.submit_mcp_inventory_edit(change, pending);
+    }
+
+    /// inventory_move: into a folder, as a drag in the inventory window does
+    /// (`rules::move_selection`). Never into or out of Marketplace Listings
+    /// (inventory_to_marketplace stages a listing), nor into the Trash
+    /// (inventory_delete).
+    pub(super) fn start_mcp_inventory_move(
+        &mut self,
+        ids: Vec<Uuid>,
+        folder: Uuid,
+        reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    ) {
+        let inv = &self.world.inventory;
+        let refuse = |reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>, e: McpError| {
+            let _ = reply_tx.send(Err(e));
+        };
+        if !inv.folders.contains_key(&folder) {
+            return refuse(reply_tx, McpError::InvalidParams(format!("no folder {folder} in your inventory")));
+        }
+        if rules::in_type(inv, folder, 14) {
+            return refuse(reply_tx, McpError::InvalidParams("that is the Trash: use inventory_delete".into()));
+        }
+        if rules::in_type(inv, folder, 53) {
+            return refuse(
+                reply_tx,
+                McpError::PermissionDenied("Marketplace Listings: use inventory_to_marketplace, which stages a listing".into()),
+            );
+        }
+        let mut names = Vec::new();
+        for id in &ids {
+            if !inv.folders.contains_key(id) && !inv.items.contains_key(id) {
+                return refuse(
+                    reply_tx,
+                    McpError::InvalidParams(format!("no item or folder {id} in your inventory")),
+                );
+            }
+            if rules::library(inv, *id) {
+                return refuse(
+                    reply_tx,
+                    McpError::PermissionDenied(format!("'{}' is in the Library", rules::name(inv, *id))),
+                );
+            }
+            if rules::in_type(inv, *id, 53) {
+                return refuse(
+                    reply_tx,
+                    McpError::PermissionDenied(format!(
+                        "'{}' is in Marketplace Listings: move it in that window",
+                        rules::name(inv, *id)
+                    )),
+                );
+            }
+            names.push(rules::name(inv, *id));
+        }
+        let worn: HashSet<Uuid> = crate::ui::appearance::items::worn_labels(&self.world).into_keys().collect();
+        let change = match rules::move_selection(inv, &ids, folder, &self.settings.inventory.protected, &worn) {
+            Ok(change) => change,
+            Err(reason) => return refuse(reply_tx, McpError::PermissionDenied(reason)),
+        };
+        if change.operations.is_empty() && change.copies.is_empty() {
+            let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
+                "ok": true,
+                "verified": true,
+                "action": "moved",
+                "note": "already there: nothing to move",
+                "folder": self.inventory_folder_json(folder),
+            }))));
+            return;
+        }
+        let pending = PendingInventory {
+            what: "moved",
+            parents: ids.iter().map(|id| (*id, folder)).collect(),
+            under: Vec::new(),
+            folder,
+            request: None,
+            ended: None,
+            started: Instant::now(),
+            reply_tx,
+            extra: json!({ "moved": names }),
+        };
+        self.submit_mcp_inventory_edit(change, pending);
+    }
+
+    /// inventory_create_folder: the inventory menu's New Folder
+    /// (`rules::create_folder`) with a name of ours.
+    pub(super) fn start_mcp_inventory_create_folder(
+        &mut self,
+        name: String,
+        parent: Option<Uuid>,
+        reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    ) {
+        use aurora_net::inventory::operations::Operation;
+        let inv = &self.world.inventory;
+        let parent = parent.unwrap_or(inv.root);
+        if parent.is_nil() || !inv.folders.contains_key(&parent) {
+            let _ = reply_tx.send(Err(McpError::InvalidParams(format!("no folder {parent} in your inventory"))));
+            return;
+        }
+        if !rules::destination(inv, parent) || rules::in_type(inv, parent, 53) {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "that folder cannot receive a new folder here (Library, Trash, My Outfits or Marketplace Listings)".into(),
+            )));
+            return;
+        }
+        let change = match rules::create_folder(parent, &name) {
+            Ok(change) => change,
+            Err(reason) => {
+                let _ = reply_tx.send(Err(McpError::InvalidParams(reason)));
+                return;
+            }
+        };
+        let Some(id) = change.operations.iter().find_map(|op| match op {
+            Operation::Folder { id, .. } => Some(*id),
+            _ => None,
+        }) else {
+            let _ = reply_tx.send(Err(McpError::Internal("no folder in the plan".into())));
+            return;
+        };
+        let pending = PendingInventory {
+            what: "folder created",
+            parents: vec![(id, parent)],
+            under: Vec::new(),
+            folder: id,
+            request: None,
+            ended: None,
+            started: Instant::now(),
+            reply_tx,
+            extra: json!({ "folder_id": id.to_string(), "parent_id": parent.to_string() }),
+        };
+        self.submit_mcp_inventory_edit(change, pending);
+    }
+}

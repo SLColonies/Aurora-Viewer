@@ -214,13 +214,19 @@ pub enum ViewerRequest {
     CommsReadHistory {
         channel_filter: Option<String>,
         limit: usize,
+        /// Only lines said after this time (Unix seconds).
+        since: Option<f64>,
     },
     CommsSend {
         message: String,
         channel: i32,
         chat_type: ChatKind,
         target_uuid: Option<Uuid>,
+        /// An open conversation's session: a group chat, an ad-hoc conference or a 1:1 IM (im_sessions_list).
+        session_id: Option<Uuid>,
     },
+    /// The open conversations (1:1 IMs, group chats, conferences) with their session ids and names.
+    ImSessionsList,
     NavWalkTo {
         position: [f32; 3],
         allow_flying: bool,
@@ -356,6 +362,21 @@ pub enum ViewerRequest {
     /// Move agent-inventory items to the Trash (never purged), read back.
     InventoryDelete {
         item_ids: Vec<Uuid>,
+    },
+    /// The inventory menu's "Copy / Move to Marketplace Listings" for an item or folder, read back.
+    InventoryToMarketplace {
+        id: Uuid,
+        copy: bool,
+    },
+    /// Move items or folders into a folder (the inventory window's drag / cut and paste), read back.
+    InventoryMove {
+        ids: Vec<Uuid>,
+        folder: Uuid,
+    },
+    /// Create a folder (the inventory menu's New Folder) under a parent (the root when None), read back.
+    InventoryCreateFolder {
+        name: String,
+        parent: Option<Uuid>,
     },
     /// Remove an item from a prim's contents, read back.
     TaskItemRemove {
@@ -804,6 +825,7 @@ impl ViewerRequest {
             | ViewerRequest::RadarScanAvatars { .. }
             | ViewerRequest::RadarScanObjects { .. }
             | ViewerRequest::CommsReadHistory { .. }
+            | ViewerRequest::ImSessionsList
             | ViewerRequest::NavMovementStatus
             | ViewerRequest::SettingsQuery { .. }
             | ViewerRequest::SettingGet { .. }
@@ -906,6 +928,9 @@ impl ViewerRequest {
             | ViewerRequest::TaskItemPermissions { .. }
             | ViewerRequest::ObjectSetPermissions { .. }
             | ViewerRequest::InventoryDelete { .. }
+            | ViewerRequest::InventoryToMarketplace { .. }
+            | ViewerRequest::InventoryMove { .. }
+            | ViewerRequest::InventoryCreateFolder { .. }
             | ViewerRequest::InventoryOfferRespond { .. }
             | ViewerRequest::TeleportOfferRespond { .. }
             | ViewerRequest::SetDisplayName { .. }
