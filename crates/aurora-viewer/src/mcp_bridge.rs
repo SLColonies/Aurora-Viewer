@@ -1767,8 +1767,17 @@ impl App {
                         }
                     }
                     Some(item) => {
-                        if !crate::world::inventory::preview::can_edit(&self.world.inventory, item, self.world.god_level) {
-                            let _ = reply_tx.send(Err(McpError::PermissionDenied("gesture is not modifiable or is in the Library".into())));
+                        // preview::can_edit is for notecards and scripts only (asset types 7 and 10): a gesture needs
+                        // its own check, the same rights the gesture editor's Save asks for (copy and modify, not Library).
+                        let editable = !crate::world::inventory::actions::library(&self.world.inventory, item)
+                            && self.world.inventory.items.get(&item).is_some_and(|it| {
+                                it.asset_type == 21
+                                    && crate::world::inventory::actions::held_for(&self.world.inventory, it, self.world.god_level)
+                                        & (crate::world::inventory::actions::COPY | crate::world::inventory::actions::MODIFY)
+                                        == crate::world::inventory::actions::COPY | crate::world::inventory::actions::MODIFY
+                            });
+                        if !editable {
+                            let _ = reply_tx.send(Err(McpError::PermissionDenied("not a gesture you can modify (needs copy and modify, not the Library)".into())));
                         } else {
                             let bytes = match gesture_from_spec(&spec).and_then(|data| {
                                 let n = data.len();
@@ -2395,6 +2404,10 @@ impl App {
             }
             ViewerRequest::VoiceSetUserMute { avatar_uuid, mute } => {
                 let resp = self.handle_mcp_voice_set_user_mute(&avatar_uuid, mute);
+                let _ = reply_tx.send(resp);
+            }
+            ViewerRequest::TypingSet { on, to, seconds } => {
+                let resp = self.handle_mcp_typing_set(on, to.as_deref(), seconds);
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::VoiceTransmit { transmitting } => {
@@ -6688,6 +6701,32 @@ impl App {
             "muted": mute,
             "status": if mute { "user_muted" } else { "user_unmuted" },
         })))
+    }
+
+    /// typing_set: hold "typing" in the nearby chat or an IM (update_local_typing keeps it going each frame).
+    fn handle_mcp_typing_set(&mut self, on: bool, to: Option<&str>, seconds: f32) -> Result<ViewerResponse, McpError> {
+        let until = Instant::now() + std::time::Duration::from_secs_f32(seconds.clamp(1.0, 120.0));
+        match to {
+            Some(s) => {
+                let id = uuid::Uuid::parse_str(s).map_err(|e| McpError::InvalidParams(format!("to: {e}")))?;
+                if let Some((old, _, _)) = self.mcp_im_typing.take()
+                    && (old != id || !on)
+                {
+                    self.send_im_typing(old, false);
+                }
+                if on {
+                    self.mcp_im_typing = Some((id, Instant::now(), until));
+                }
+            }
+            None => {
+                if on {
+                    self.mcp_typing_until = Some(until);
+                } else if self.mcp_typing_until.take().is_some() {
+                    self.stop_local_typing();
+                }
+            }
+        }
+        Ok(ViewerResponse::Json(json!({ "ok": true, "typing": on, "to": to })))
     }
 
     fn handle_mcp_voice_transmit(&mut self, transmitting: bool) -> Result<ViewerResponse, McpError> {

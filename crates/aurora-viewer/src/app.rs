@@ -420,6 +420,10 @@ pub struct App {
     world: World,
     bridge_runtime: crate::world::bridge::Bridge,
     native_anchor: crate::movement::movelock::Controller,
+    /// typing_set (MCP): hold the nearby-chat typing until then.
+    mcp_typing_until: Option<Instant>,
+    /// typing_set to a resident: (who, next notice due, until).
+    mcp_im_typing: Option<(uuid::Uuid, Instant, Instant)>,
     anchor_stands: crate::ao::anchor::StandCheck,
     /// Keep the verified standing set through an asynchronous stand-up reply.
     anchor_pose: Option<(u64, crate::ao::Set)>,
@@ -1667,6 +1671,8 @@ impl App {
             },
             bridge_runtime: Default::default(),
             native_anchor: Default::default(),
+            mcp_typing_until: None,
+            mcp_im_typing: None,
             anchor_stands: Default::default(),
             anchor_pose: None,
             bridge_services: Default::default(),
@@ -15186,6 +15192,29 @@ impl App {
             self.stop_local_typing();
             return;
         }
+        // typing_set (MCP): an IM's notice again every 4 s (ME_TYPING_TIMEOUT) until its time is up
+        let now = Instant::now();
+        if let Some((to, due, until)) = self.mcp_im_typing {
+            if now >= until {
+                self.mcp_im_typing = None;
+                self.send_im_typing(to, false);
+            } else if now >= due {
+                self.mcp_im_typing = Some((to, now + std::time::Duration::from_secs(4), until));
+                self.send_im_typing(to, true);
+            }
+        }
+        // typing_set (MCP) in the nearby chat: held like the demo's, no key needed, until its time is up
+        if let Some(until) = self.mcp_typing_until {
+            if now < until && matches!(self.screen, Screen::World) {
+                if self.chat_ui.hold_local_typing(now) {
+                    self.send_local_typing(true);
+                }
+                return;
+            }
+            self.mcp_typing_until = None;
+            self.stop_local_typing();
+            return;
+        }
         // AURORA_DEMO_TYPING: we type from our arrival on, no key needed
         if self.demo && crate::demo::typing_scenario() && matches!(self.screen, Screen::World) {
             if self.chat_ui.hold_local_typing(Instant::now()) {
@@ -15221,6 +15250,17 @@ impl App {
             } else {
                 aurora_net::ChatType::StopTyping
             },
+        });
+    }
+
+    /// LLIMModel::sendTypingState for typing_set: the notice to a resident, in the session of the two of us.
+    fn send_im_typing(&mut self, to: uuid::Uuid, typing: bool) {
+        self.send(NetCommand::SendImDialog {
+            to,
+            dialog: if typing { crate::world::IM_TYPING_START } else { crate::world::IM_TYPING_STOP },
+            id: uuid::Uuid::from_u128(self.world.agent_id.as_u128() ^ to.as_u128()),
+            message: "typing".to_owned(),
+            bucket: Vec::new(),
         });
     }
 

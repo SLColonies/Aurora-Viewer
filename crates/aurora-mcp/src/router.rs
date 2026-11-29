@@ -2276,6 +2276,16 @@ impl McpRouter {
                 Ok(text_block(into_json(resp)))
             }
 
+            "typing_set" => {
+                let on = args.get("on").or_else(|| args.get("typing")).and_then(Value::as_bool).unwrap_or(true);
+                let to = args.get("to").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                let seconds = args.get("seconds").and_then(Value::as_f64).unwrap_or(60.0) as f32;
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::TypingSet { on, to, seconds }, 5_000)
+                    .await?;
+                Ok(text_block(into_json(resp)))
+            }
+
             "voice_transmit" => {
                 let transmitting = args
                     .get("transmitting")
@@ -4315,6 +4325,20 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             in_compact_profile: false,
         },
         ToolDefinition {
+            name: "typing_set".into(),
+            description: "Show that the avatar is typing, as a person writing a reply would: in the nearby chat (the typing animation and the typing notice others see) or, with `to`, in the IM conversation with that resident. Held until turned off or for `seconds` (default 60, at most 120). Requires an active automation lease.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "on": { "type": "boolean", "description": "True to start showing typing, false to stop" },
+                    "to": { "type": "string", "description": "A resident's key: type in the IM with them instead of the nearby chat" },
+                    "seconds": { "type": "number", "description": "Stop by itself after this long (default 60, at most 120)" }
+                },
+                "required": ["on"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
             name: "voice_transmit".into(),
             description: "Set the avatar's in-world microphone transmission state (push-to-talk). When enabled with an active microphone, avatar transmits voice audio into the region. Requires an active automation lease.".into(),
             input_schema: json!({
@@ -4424,6 +4448,7 @@ const REQUIRES_LEASE_TOOLS: &[&str] = &[
     "voice_set_user_volume",
     "voice_set_user_mute",
     "voice_transmit",
+    "typing_set",
     "comms_send",
 ];
 

@@ -741,6 +741,13 @@ pub enum ViewerRequest {
     VoiceTransmit {
         transmitting: bool,
     },
+    /// Show "typing": in the nearby chat (the typing animation and notice) or, with `to`, in the IM with that
+    /// resident. Held until turned off, or for `seconds` (at most 120).
+    TypingSet {
+        on: bool,
+        to: Option<String>,
+        seconds: f32,
+    },
 }
 
 /// Raw frame returned from the viewer/render pipeline before off-thread PNG encoding.
@@ -893,6 +900,7 @@ impl ViewerRequest {
             | ViewerRequest::VoiceSetUserVolume { .. }
             | ViewerRequest::VoiceSetUserMute { .. }
             | ViewerRequest::VoiceTransmit { .. }
+            | ViewerRequest::TypingSet { .. }
             | ViewerRequest::ViewerLogin { .. }
             | ViewerRequest::ScriptPromptRespond { .. }
             | ViewerRequest::TaskItemPermissions { .. }
