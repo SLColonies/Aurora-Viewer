@@ -369,6 +369,16 @@ impl McpRouter {
                 Ok(text_block(into_json(resp)))
             }
 
+            "im_session_join" => {
+                let session_id = parse_opt_uuid(args, "session_id")?
+                    .ok_or_else(|| McpError::InvalidParams("session_id is required".into()))?;
+                let name = args.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::ImSessionJoin { session_id, name }, 20_000)
+                    .await?;
+                Ok(text_block(into_json(resp)))
+            }
+
             "comms_send" => {
                 let message = req_str(args, "message")?;
                 let channel = args.get("channel").and_then(Value::as_i64).unwrap_or(0) as i32;
@@ -2862,6 +2872,19 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             in_compact_profile: false,
         },
         ToolDefinition {
+            name: "im_session_join".into(),
+            description: "Join a group chat or ad-hoc conference by its session id when it is not open here (a logout leaves every conference): asks the chat server as accepting an invitation does, and answers once it is joined (then comms_send with session_id posts into it), or that it no longer exists. Requires an active automation lease.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "The conference or group chat's session id (a comms_read_history entry's session_id, or a group's id)" },
+                    "name": { "type": "string", "description": "Its name, to show until the server's reply" }
+                },
+                "required": ["session_id"]
+            }),
+            in_compact_profile: false,
+        },
+        ToolDefinition {
             name: "im_sessions_list".into(),
             description: "List the open conversations: 1:1 IMs, group chats and ad-hoc conferences, each with its session_id (for comms_send), kind, name, participants, unread count and last line.".into(),
             input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
@@ -4571,6 +4594,7 @@ const REQUIRES_LEASE_TOOLS: &[&str] = &[
     "inventory_to_marketplace",
     "inventory_move",
     "inventory_create_folder",
+    "im_session_join",
 ];
 
 const CONDITIONAL_LEASE_TOOLS: &[&str] = &["viewer_call", "livemesh_control", "asset_upload"];
@@ -4645,7 +4669,7 @@ mod tests {
     #[test]
     fn mcp_router_exposes_legacy_and_aurora_tools() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 139, "expected 139 total tools (43 Legacy + 96 Aurora-native)");
+        assert_eq!(defs.len(), 140, "expected 140 total tools (43 Legacy + 97 Aurora-native)");
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         // Verify all 43 Legacy Viewer compatibility tools
         for legacy in [
@@ -4705,6 +4729,7 @@ mod tests {
             "comms_read_history",
             "comms_send",
             "im_sessions_list",
+            "im_session_join",
             "inventory_to_marketplace",
             "inventory_move",
             "inventory_create_folder",

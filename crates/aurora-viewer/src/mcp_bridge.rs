@@ -253,6 +253,7 @@ pub struct McpBridge {
     pending_takes: VecDeque<PendingTake>,
     pending_trash: VecDeque<inv_tools::PendingTrash>,
     pending_inventory: VecDeque<inv_tools::PendingInventory>,
+    pending_joins: VecDeque<comms::PendingJoin>,
     pending_radar: VecDeque<PendingRadar>,
     pending_offers: VecDeque<offers::PendingOffer>,
     pending_costs: VecDeque<land_impact::PendingCost>,
@@ -787,6 +788,7 @@ impl App {
         self.poll_mcp_contents();
         self.poll_mcp_inventory_delete();
         self.poll_mcp_inventory_edits();
+        self.poll_mcp_im_session_joins();
         self.poll_mcp_offers();
         self.poll_mcp_land_impact();
         let scans = std::mem::take(&mut self.mcp_bridge.pending_radar);
@@ -1159,6 +1161,9 @@ impl App {
             ViewerRequest::CommsReadHistory { channel_filter, limit, since } => {
                 let resp = self.handle_mcp_comms_read_history(channel_filter, limit, since);
                 let _ = reply_tx.send(resp);
+            }
+            ViewerRequest::ImSessionJoin { session_id, name } => {
+                self.start_mcp_im_session_join(session_id, name, reply_tx);
             }
             ViewerRequest::ImSessionsList => {
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(self.mcp_im_sessions())));

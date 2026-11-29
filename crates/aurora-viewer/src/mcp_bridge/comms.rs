@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::world::ChatKind as Line;
+use std::time::Duration;
 
 fn unix(t: SystemTime) -> f64 {
     t.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
@@ -146,7 +147,89 @@ fn read_history(world: &crate::world::World, channel_filter: Option<String>, lim
     }))
 }
 
+/// How long the chat server may take to answer a join.
+const JOIN_DEADLINE: Duration = Duration::from_secs(15);
+
+/// im_session_join waiting for the ChatSessionRequest reply.
+pub(in crate::app) struct PendingJoin {
+    session: Uuid,
+    started: Instant,
+    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+}
+
 impl App {
+    /// im_session_join: an open session answers at once; else ask to join it.
+    pub(super) fn start_mcp_im_session_join(
+        &mut self,
+        session: Uuid,
+        name: Option<String>,
+        reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    ) {
+        if session.is_nil() || session == self.world.agent_id {
+            let _ = reply_tx.send(Err(McpError::InvalidParams("not a session id".into())));
+            return;
+        }
+        if self.world.groups.sessions.get(&session).is_some_and(|s| s.active && !s.closed) {
+            let _ = reply_tx.send(Ok(ViewerResponse::Json(self.mcp_joined(session, true))));
+            return;
+        }
+        if self.world.social.ims.iter().any(|s| s.other == session) && !self.world.is_group_session(&session) {
+            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                "that is a 1:1 conversation: comms_send with its session_id or target_uuid".into(),
+            )));
+            return;
+        }
+        if self.world.groups.is_member(&session) {
+            // one of our groups: open its chat as the groups list does
+            self.world.start_group_chat(session);
+        } else {
+            self.world.rejoin_session(session, name.as_deref().unwrap_or(""));
+        }
+        self.mcp_bridge.pending_joins.push_back(PendingJoin {
+            session,
+            started: Instant::now(),
+            reply_tx,
+        });
+    }
+
+    fn mcp_joined(&self, session: Uuid, already: bool) -> Value {
+        let info = self.world.groups.sessions.get(&session);
+        json!({
+            "ok": true,
+            "joined": true,
+            "already_open": already,
+            "session_id": session.to_string(),
+            "kind": self.session_kind(&session),
+            "name": self.world.session_title(&session),
+            "participants": info.map(|i| i.participants.iter().map(|p| json!({
+                "id": p.to_string(),
+                "name": self.world.social.name_of(p),
+            })).collect::<Vec<_>>()),
+        })
+    }
+
+    pub(super) fn poll_mcp_im_session_joins(&mut self) {
+        let now = Instant::now();
+        for p in std::mem::take(&mut self.mcp_bridge.pending_joins) {
+            let info = self.world.groups.sessions.get(&p.session);
+            if info.is_some_and(|s| s.active && !s.closed) {
+                let _ = p.reply_tx.send(Ok(ViewerResponse::Json(self.mcp_joined(p.session, false))));
+            } else if info.is_none_or(|s| s.closed) {
+                self.world.forget_session(p.session);
+                let _ = p.reply_tx.send(Err(McpError::InvalidParams(
+                    "the chat server says this session no longer exists (or we may not join it)".into(),
+                )));
+            } else if now.duration_since(p.started) > JOIN_DEADLINE {
+                self.world.forget_session(p.session);
+                let _ = p.reply_tx.send(Err(McpError::Internal(
+                    "the chat server never accepted the join: we are not in that session".into(),
+                )));
+            } else {
+                self.mcp_bridge.pending_joins.push_back(p);
+            }
+        }
+    }
+
     fn session_kind(&self, session: &Uuid) -> &'static str {
         session_kind(&self.world, session)
     }
@@ -298,7 +381,6 @@ impl App {
 mod tests {
     use super::*;
     use crate::world::{ChatLine, Origin, World};
-    use std::time::Duration;
 
     const CONF: Uuid = Uuid::from_u128(0xC0F);
     const JANE: Uuid = Uuid::from_u128(2);

@@ -179,6 +179,38 @@ pub(in crate::app) struct PendingInventory {
     extra: Value,
 }
 
+impl McpBridge {
+    /// The inventory window's mutation `request` answered: AIS gives new
+    /// folders ids of its own (`Reply::created`, planned id to real id), so a
+    /// read-back waiting on a planned id follows it to the real one.
+    pub(in crate::app) fn inventory_created(&mut self, request: Uuid, created: &HashMap<Uuid, Uuid>) {
+        if created.is_empty() {
+            return;
+        }
+        let real = |id: &mut Uuid| {
+            if let Some(r) = created.get(id) {
+                *id = *r;
+            }
+        };
+        for p in self.pending_inventory.iter_mut().filter(|p| p.request == Some(request)) {
+            for (a, b) in p.parents.iter_mut().chain(p.under.iter_mut()) {
+                real(a);
+                real(b);
+            }
+            real(&mut p.folder);
+            if let Some(extra) = p.extra.as_object_mut() {
+                for v in extra.values_mut() {
+                    if let Some(id) = v.as_str().and_then(|s| Uuid::parse_str(s).ok())
+                        && let Some(r) = created.get(&id)
+                    {
+                        *v = json!(r.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl App {
     /// Send a mutation through the inventory window's own path (the listings
     /// guard, then the edit), with its read-back queued. Refused while another

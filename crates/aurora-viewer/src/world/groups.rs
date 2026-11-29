@@ -448,6 +448,39 @@ impl World {
         }
     }
 
+    /// Ask to join a chat session we are not in (a conference left by our
+    /// logout): ChatSessionRequest "accept invitation", as an invitation's
+    /// acceptance does, then its recent messages. The reply marks the
+    /// session active, or closed when it no longer exists.
+    pub fn rejoin_session(&mut self, session: Uuid, name: &str) {
+        self.info_mut(session, name);
+        self.session_lines(session);
+        self.groups.restoring.remove(&session);
+        if let Some(s) = self.groups.sessions.get_mut(&session) {
+            s.active = false;
+            s.closed = false;
+        }
+        self.groups.out.push(NetCommand::ChatSession {
+            method: SessionMethod::AcceptInvitation,
+            session,
+        });
+        if let Some(s) = self.groups.sessions.get_mut(&session)
+            && !s.history_fetched
+        {
+            s.history_fetched = true;
+            self.groups.out.push(NetCommand::ChatSession {
+                method: SessionMethod::FetchHistory,
+                session,
+            });
+        }
+    }
+
+    /// Forget a session whose join was never answered (nothing is sent).
+    pub fn forget_session(&mut self, session: Uuid) {
+        self.groups.sessions.remove(&session);
+        self.social.ims.retain(|s| s.other != session);
+    }
+
     /// Send text to a group / conference session (IM_SESSION_SEND).
     pub fn send_session_im(&mut self, session: Uuid, text: &str) {
         // Sending is an explicit request to open the displayed conversation,

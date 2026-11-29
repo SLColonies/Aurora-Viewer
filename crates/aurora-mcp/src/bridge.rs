@@ -227,6 +227,11 @@ pub enum ViewerRequest {
     },
     /// The open conversations (1:1 IMs, group chats, conferences) with their session ids and names.
     ImSessionsList,
+    /// Join a conference or group chat by its session id (one we left, e.g. at logout), read back.
+    ImSessionJoin {
+        session_id: Uuid,
+        name: Option<String>,
+    },
     NavWalkTo {
         position: [f32; 3],
         allow_flying: bool,
@@ -931,6 +936,7 @@ impl ViewerRequest {
             | ViewerRequest::InventoryToMarketplace { .. }
             | ViewerRequest::InventoryMove { .. }
             | ViewerRequest::InventoryCreateFolder { .. }
+            | ViewerRequest::ImSessionJoin { .. }
             | ViewerRequest::InventoryOfferRespond { .. }
             | ViewerRequest::TeleportOfferRespond { .. }
             | ViewerRequest::SetDisplayName { .. }

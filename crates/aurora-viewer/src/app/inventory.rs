@@ -654,6 +654,10 @@ impl App {
         if self.inventory_ui.pending != Some(request) {
             return;
         }
+        // the server's ids for the folders we planned: an MCP edit reads them back by these
+        if let Ok(reply) = &result {
+            self.mcp_bridge.inventory_created(request, &reply.created);
+        }
         let thumbnail_upload = self.inventory_images.contains_request(request);
         let result = match result {
             Ok(reply) if !reply.copies.is_empty() => {
