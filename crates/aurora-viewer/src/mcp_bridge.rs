@@ -2345,6 +2345,10 @@ impl App {
                 let resp = self.handle_mcp_typing_set(on, to.as_deref(), seconds);
                 let _ = reply_tx.send(resp);
             }
+            ViewerRequest::TeleportOfferSend { to, message } => {
+                let resp = self.handle_mcp_teleport_offer_send(&to, message.as_deref());
+                let _ = reply_tx.send(resp);
+            }
             ViewerRequest::VoiceTransmit { transmitting } => {
                 let resp = self.handle_mcp_voice_transmit(transmitting);
                 let _ = reply_tx.send(resp);
@@ -6671,6 +6675,41 @@ impl App {
             }
         }
         Ok(ViewerResponse::Json(json!({ "ok": true, "typing": on, "to": to })))
+    }
+
+    /// teleport_offer_send: the Offer Teleport menu's send (ContactsAction::SendTeleportOffer), with RLVa's gate.
+    fn handle_mcp_teleport_offer_send(&mut self, to: &[String], message: Option<&str>) -> Result<ViewerResponse, McpError> {
+        if !self.in_world() {
+            return Err(McpError::InvalidParams("not logged in".into()));
+        }
+        let mut ids = Vec::new();
+        for s in to {
+            let id = uuid::Uuid::parse_str(s.trim()).map_err(|e| McpError::InvalidParams(format!("to: {s}: {e}")))?;
+            if id.is_nil() || id == self.world.agent_id {
+                return Err(McpError::InvalidParams(format!("to: {s} is not another resident")));
+            }
+            if !self.world.rlva_can_offer_teleport(id) {
+                return Err(McpError::InvalidParams(format!("RLVa forbids offering {s} a teleport")));
+            }
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let message = match message {
+            Some(m) => m.to_owned(),
+            None => aurora_i18n::tr!("common-join-me-in", region = self.world.region_name()).to_string(),
+        };
+        let region = self.world.region_name();
+        let pos = self.world.agent.position;
+        let cmd = self.world.offer_teleport(ids.clone(), &message);
+        self.send(cmd);
+        Ok(ViewerResponse::Json(json!({
+            "ok": true,
+            "sent_to": ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+            "message": message,
+            "location": { "region": region, "position": [pos.x, pos.y, pos.z] },
+            "note": "an offer, not a teleport: they accept or decline it themselves",
+        })))
     }
 
     fn handle_mcp_voice_transmit(&mut self, transmitting: bool) -> Result<ViewerResponse, McpError> {

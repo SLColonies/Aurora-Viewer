@@ -774,6 +774,11 @@ pub enum ViewerRequest {
         to: Option<String>,
         seconds: f32,
     },
+    /// Offer residents a teleport to where the avatar stands (send_lures): the message, then our SLURL.
+    TeleportOfferSend {
+        to: Vec<String>,
+        message: Option<String>,
+    },
 }
 
 /// Raw frame returned from the viewer/render pipeline before off-thread PNG encoding.
@@ -928,6 +933,7 @@ impl ViewerRequest {
             | ViewerRequest::VoiceSetUserMute { .. }
             | ViewerRequest::VoiceTransmit { .. }
             | ViewerRequest::TypingSet { .. }
+            | ViewerRequest::TeleportOfferSend { .. }
             | ViewerRequest::ViewerLogin { .. }
             | ViewerRequest::ScriptPromptRespond { .. }
             | ViewerRequest::TaskItemPermissions { .. }

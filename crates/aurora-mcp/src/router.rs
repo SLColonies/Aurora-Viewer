@@ -2356,6 +2356,22 @@ impl McpRouter {
                 Ok(text_block(into_json(resp)))
             }
 
+            "teleport_offer_send" => {
+                let to: Vec<String> = match args.get("to") {
+                    Some(Value::String(s)) => vec![s.clone()],
+                    Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+                    _ => Vec::new(),
+                };
+                if to.is_empty() {
+                    return Err(McpError::InvalidParams("to: one resident's key, or a list of them, is required".into()));
+                }
+                let message = args.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::TeleportOfferSend { to, message }, 5_000)
+                    .await?;
+                Ok(text_block(into_json(resp)))
+            }
+
             "typing_set" => {
                 let on = args.get("on").or_else(|| args.get("typing")).and_then(Value::as_bool).unwrap_or(true);
                 let to = args.get("to").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -4466,6 +4482,19 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             in_compact_profile: false,
         },
         ToolDefinition {
+            name: "teleport_offer_send".into(),
+            description: "Offer one or more residents a teleport to where the avatar stands now, as the Offer Teleport menu does: they get the invitation with its message and our location, and accept or decline it themselves. Teleport to the spot first if they should land somewhere else. The region's landing point may still apply to them unless the avatar is its owner or an estate manager. Requires an active automation lease.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "to": { "description": "A resident's key, or a list of keys (friends_list or radar_scan_avatars give them)", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
+                    "message": { "type": "string", "description": "The invitation's text (default: \"Join me in <region>\")" }
+                },
+                "required": ["to"]
+            }),
+            in_compact_profile: true,
+        },
+        ToolDefinition {
             name: "typing_set".into(),
             description: "Show that the avatar is typing, as a person writing a reply would: in the nearby chat (the typing animation and the typing notice others see) or, with `to`, in the IM conversation with that resident. Held until turned off or for `seconds` (default 60, at most 120). Requires an active automation lease.".into(),
             input_schema: json!({
@@ -4590,6 +4619,7 @@ const REQUIRES_LEASE_TOOLS: &[&str] = &[
     "voice_set_user_mute",
     "voice_transmit",
     "typing_set",
+    "teleport_offer_send",
     "comms_send",
     "inventory_to_marketplace",
     "inventory_move",
