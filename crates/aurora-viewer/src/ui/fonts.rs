@@ -3,12 +3,14 @@
 //! embedded with their semi-bold face (SIL OFL, see
 //! assets/fonts/LICENSE-*.txt); installed
 //! system fonts are listed too. Characters none of them has come from the
-//! system's fonts (`fallback`).
+//! system's fonts (`fallback`), except N'Ko, drawn like the Legacy Viewer
+//! with DejaVu Sans's glyphs (`nko`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub mod fallback;
+pub mod nko;
 pub mod preview;
 
 pub const INTER: &str = "Inter";
@@ -435,6 +437,8 @@ fn install(ctx: &egui::Context, definitions: egui::FontDefinitions) {
         data.insert_temp(egui::Id::unique(INSTALLED_ID), frame);
     });
     let scale = scale(ctx);
+    let shift = definitions.font_data.get(MAIN).map_or(0.0, |face| face.tweak.y_offset_factor);
+    nko::install(ctx, scale, shift);
     let mut scaled = definitions;
     for face in scaled.font_data.values_mut() {
         let face = Arc::make_mut(face);

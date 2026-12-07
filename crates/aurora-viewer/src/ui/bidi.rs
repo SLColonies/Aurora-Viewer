@@ -18,13 +18,29 @@
 //!
 //! The Legacy Viewer has neither shaping nor bidi (no HarfBuzz nor FriBidi in
 //! its sources, LLFontGL draws characters in memory order): this goes beyond
-//! it.
+//! it. Except for N'Ko, read here from left to right like any left-to-right
+//! letter (class L): scripted "alien language" HUDs speak in N'Ko letters for
+//! the Legacy Viewer's left-to-right glyphs (`fonts::nko`).
 
 use egui::epaint::text::{ByteIndex, FontsView, Galley, LayoutJob, LayoutSection, TextWrapping};
 use egui::{Pos2, Rect, Vec2};
 use std::ops::Range;
 use std::sync::Arc;
-use unicode_bidi::{BidiClass, Level, ParagraphBidiInfo, bidi_class};
+use unicode_bidi::{BidiClass, BidiDataSource, Level, ParagraphBidiInfo};
+
+/// Unicode's bidirectional classes, N'Ko's letters and marks made left to
+/// right (see the module's comment).
+struct Classes;
+
+impl BidiDataSource for Classes {
+    fn bidi_class(&self, c: char) -> BidiClass {
+        bidi_class(c)
+    }
+}
+
+fn bidi_class(c: char) -> BidiClass {
+    if super::fonts::nko::is_nko(c) { BidiClass::L } else { unicode_bidi::bidi_class(c) }
+}
 
 /// The direction of a paragraph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +65,7 @@ pub fn has_rtl(text: &str) -> bool {
 /// Whether a paragraph of `text` reads from right to left: its first
 /// letter is a right-to-left one (rules P2 and P3).
 pub fn rtl_paragraph(text: &str) -> bool {
-    has_rtl(text) && unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl
+    has_rtl(text) && unicode_bidi::get_base_direction_with_data_source(&Classes, text) == unicode_bidi::Direction::Rtl
 }
 
 /// Lay `job` out like `fonts.layout_job`, in display order.
@@ -321,10 +337,10 @@ struct VisualRow {
 
 /// Characters the shaper would write from right to left if a run started
 /// with them: those of the right-to-left scripts. Outside a word, each one
-/// goes in its own section.
+/// goes in its own section. Not N'Ko, which `fonts::nko` draws unshaped.
 fn rtl_script(c: char) -> bool {
     matches!(c as u32,
-        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+        0x0590..=0x07BF | 0x0800..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
 }
 
 /// Characters of a right-to-left word: letters, their marks and the joiners.
@@ -451,7 +467,7 @@ fn visual_rows(job: &LayoutJob, base: Base, measure: &mut dyn FnMut(&str, &Layou
             }
             None => para,
         };
-        let info = ParagraphBidiInfo::new(analysed, level);
+        let info = ParagraphBidiInfo::new_with_data_source(&Classes, analysed, level);
         let rtl = info.paragraph_level.is_rtl();
         // the width of a run of the paragraph's characters, section by
         // section (a section is shaped on its own)
@@ -835,6 +851,19 @@ mod tests {
         assert!(has_rtl("مرحبا"));
         assert!(has_rtl("שלום"));
         assert!(has_rtl("١٢٣"), "Arabic-Indic digits are reversed by the shaper");
+    }
+
+    /// The "Interloper" HUD's "i use firestorm": laid out as it is, words
+    /// and letters in reading order from the left, as the Legacy Viewer
+    /// shows it.
+    #[test]
+    fn nko_reads_from_left_to_right_like_the_legacy_viewer() {
+        let alien = "ߌ ߎߛߍ ߝߌߙߍߛߕߏߙߡ";
+        assert!(!has_rtl(alien));
+        assert!(!rtl_paragraph(alien));
+        assert!(!rtl_paragraph("ߎߛߍ مرحبا"), "its first letter is a left-to-right one");
+        // in an Arabic sentence, an N'Ko word is a left-to-right word
+        assert_eq!(shown(&job("مرحبا ߎߛߍ ߌ"), Base::Auto), ["[ߎߛߍ ߌ ][*مرحبا]"]);
     }
 
     #[test]
