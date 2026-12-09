@@ -166,8 +166,8 @@ When Aurora Viewer is launched with `--mcp`, it provides a **local-only, two-way
 ### Using It from Aurora Viewer (Human Operator)
 
 1. Launch Aurora Viewer with `--mcp`. While no agent holds a lease, a compact **`Agent`** pill sits at the top-center of the viewport (showing an unread badge whenever an agent replies while collapsed).
-2. Click **`Agent`** (or **`Agent chat`** inside an active Agent Control bar) to expand the drawer. When an agent calls `human_ask`, the drawer auto-opens with a highlighted *"waiting for your reply"* notice and focuses the input box.
-3. Type your question or instruction and press **Enter** (or click **Send**). While the text box is focused, avatar movement keys (`WASD`) and world shortcuts are suppressed. Press **Escape** to unfocus back to the world, or click **Clear** to wipe the local transcript.
+2. Click **`Agent`** (or **`Agent chat`** inside an active Agent Control bar), or press **`Ctrl+Shift+O`** (**`Cmd+Shift+O`** on macOS), to toggle the drawer. When an agent calls `human_ask`, the drawer auto-opens with a highlighted *"waiting for your reply"* notice and focuses the input box.
+3. Type your question or instruction (press **`Shift+Enter`** for a newline) and press **`Enter`** (or click **Send**). When two or more agents are active or have posted in Agent Chat, use the **`To: All agents | <agent>`** selector above the input box to address a specific agent or broadcast to all. While the text box is focused, avatar movement keys (`WASD`) and world shortcuts are suppressed. Press **`Escape`** to unfocus back to the world, or click **`Clear`** to wipe the local transcript.
 
 ### Using It from an MCP Agent
 

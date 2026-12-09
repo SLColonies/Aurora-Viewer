@@ -17042,7 +17042,7 @@ agent-control-mode-auto = Laisser entrer
 agent-control-mode-hold = Bloquer
 agent-chat-toggle = Agent
 agent-chat-title = Discussion agent
-agent-chat-placeholder = Poser une question ou donner une consigne à l’agent…
+agent-chat-placeholder = Poser une question ou donner une consigne… (Maj+Entrée pour nouvelle ligne)
 agent-chat-send = Envoyer
 agent-chat-clear = Effacer
 agent-chat-you = Vous
@@ -17050,6 +17050,10 @@ agent-chat-waiting = { $agent } attend votre réponse
 agent-chat-waiting-generic = L’agent attend votre réponse
 agent-chat-empty = Local uniquement — ces messages restent entre vous et les agents MCP connectés, jamais envoyés sur le chat en jeu.
 agent-chat-too-long = Message trop long ({ $max } octets max).
+agent-chat-toggle-hint = Afficher ou masquer la discussion agent ({ $shortcut })
+agent-chat-to = À :
+agent-chat-all-agents = Tous les agents
+agent-chat-you-to = Vous → { $agent }
 
 bug-copy-version = Copier la version du viewer
 

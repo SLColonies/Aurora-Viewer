@@ -5086,6 +5086,7 @@ impl App {
                 unread_for_human: 0,
                 awaiting_reply: false,
                 awaiting_owner: None,
+                known_agents: Vec::new(),
             }
         };
         if chat_open && chat_snapshot.unread_for_human > 0 {
@@ -5103,6 +5104,9 @@ impl App {
             &chat_snapshot,
             &mut self.mcp_bridge.agent_chat_ui,
         );
+        if self.mcp_bridge.agent_chat_ui.open != chat_open {
+            ctx.request_repaint();
+        }
         if self.mcp_bridge.agent_chat_ui.open && human_chat.unread_for_human() > 0 {
             human_chat.mark_seen_by_human();
         }
@@ -5131,8 +5135,7 @@ impl App {
                 leases.set_mode(mode);
                 events.publish("lease", "HumanModeChanged", json!({ "mode": mode }));
             }
-            Some(crate::ui::agent_control::AgentControlAction::SendMessage(text)) => {
-                let target_agent = view.active.as_ref().map(|a| a.owner.clone());
+            Some(crate::ui::agent_control::AgentControlAction::SendMessage { text, target_agent }) => {
                 match human_chat.post_from_human(&text, target_agent) {
                     Ok(msg) => {
                         self.mcp_bridge.agent_chat_ui.error = None;

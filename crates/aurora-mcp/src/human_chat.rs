@@ -74,6 +74,7 @@ pub struct HumanChatSnapshot {
     pub unread_for_human: usize,
     pub awaiting_reply: bool,
     pub awaiting_owner: Option<String>,
+    pub known_agents: Vec<String>,
 }
 
 /// Lightweight unread summary piggybacked onto MCP tool responses (`_human_inbox`).
@@ -267,11 +268,21 @@ impl HumanChat {
     /// Snapshot the transcript and indicators for the Aurora Viewer UI.
     pub fn snapshot_for_ui(&self) -> HumanChatSnapshot {
         let inner = self.inner.lock();
+        let mut known_agents = Vec::new();
+        for owner in &inner.awaiting_owners {
+            push_unique_owner(&mut known_agents, owner);
+        }
+        for msg in &inner.messages {
+            if let ChatAuthor::Agent { owner } = &msg.author {
+                push_unique_owner(&mut known_agents, owner);
+            }
+        }
         HumanChatSnapshot {
             messages: inner.messages.iter().cloned().collect(),
             unread_for_human: self.unread_for_human.load(Ordering::Acquire),
             awaiting_reply: self.awaiting_reply_count.load(Ordering::Acquire) > 0,
             awaiting_owner: inner.awaiting_owners.last().cloned(),
+            known_agents,
         }
     }
 
@@ -368,6 +379,12 @@ impl HumanChat {
             latest_id: msg.id,
             latest_preview: preview_text(&msg.text, MAX_PREVIEW_CHARS),
         })
+    }
+}
+
+fn push_unique_owner(owners: &mut Vec<String>, owner: &str) {
+    if !owner.is_empty() && !owners.iter().any(|existing| existing == owner) {
+        owners.push(owner.to_owned());
     }
 }
 
@@ -489,5 +506,18 @@ mod tests {
         }
         assert!(!chat.is_awaiting_reply());
         assert_eq!(chat.snapshot_for_ui().awaiting_owner, None);
+    }
+
+    #[test]
+    fn snapshot_for_ui_deduplicates_known_agents_in_order() {
+        let chat = HumanChat::new();
+        chat.post_from_agent("builder", "Working on walls.", false).unwrap();
+        chat.post_from_agent("inspector", "Checking scripts.", false).unwrap();
+        chat.post_from_agent("builder", "Almost done.", false).unwrap();
+        let _guard = chat.begin_waiting_for_human(Some("inspector".into()));
+        let _guard2 = chat.begin_waiting_for_human(Some("scout".into()));
+
+        let snap = chat.snapshot_for_ui();
+        assert_eq!(snap.known_agents, vec!["inspector", "scout", "builder"]);
     }
 }

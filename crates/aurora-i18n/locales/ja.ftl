@@ -16830,7 +16830,7 @@ agent-control-mode-auto = 許可する
 agent-control-mode-hold = 保留
 agent-chat-toggle = エージェント
 agent-chat-title = エージェントチャット
-agent-chat-placeholder = エージェントへの質問や指示を入力…
+agent-chat-placeholder = エージェントへの質問や指示を入力…（Shift+Enter で改行）
 agent-chat-send = 送信
 agent-chat-clear = クリア
 agent-chat-you = あなた
@@ -16838,6 +16838,10 @@ agent-chat-waiting = { $agent } が返信を待っています
 agent-chat-waiting-generic = エージェントが返信を待っています
 agent-chat-empty = ローカル専用 — このメッセージは接続中のMCPエージェントとのみ共有され、ワールド内のチャットには送信されません。
 agent-chat-too-long = メッセージが長すぎます（最大 { $max } バイト）。
+agent-chat-toggle-hint = エージェントチャットを切り替え ({ $shortcut })
+agent-chat-to = 宛先:
+agent-chat-all-agents = 全エージェント
+agent-chat-you-to = あなた → { $agent }
 
 bug-copy-version = ビューアーのバージョンをコピー
 

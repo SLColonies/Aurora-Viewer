@@ -1375,8 +1375,10 @@ exe before publishing; the local build also writes it to `version.txt`.
   A third value after the name (the Firestorm form) is ignored with a
   warning.
 - `--mcp`, `--mcp-port`, `--headless`, `--offscreen-gpu`: starts the loopback
-  MCP server and optionally runs without a window (`--headless` on CPU or
-  `--offscreen-gpu` with offscreen rendering); see [docs/MCP.md](docs/MCP.md).
+  MCP server (with the cooperative Agent Control bar and local In-Viewer
+  Agent Chat toggled via `Ctrl+Shift+O` / `Cmd+Shift+O`) and optionally runs
+  without a window (`--headless` on CPU or `--offscreen-gpu` with offscreen
+  rendering); see [docs/MCP.md](docs/MCP.md).
 
 ### Demo mode and test switches
 

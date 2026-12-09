@@ -17036,7 +17036,7 @@ agent-control-mode-auto = Let agents in
 agent-control-mode-hold = Hold
 agent-chat-toggle = Agent
 agent-chat-title = Agent chat
-agent-chat-placeholder = Ask or instruct the agent…
+agent-chat-placeholder = Ask or instruct the agent… (Shift+Enter for new line)
 agent-chat-send = Send
 agent-chat-clear = Clear
 agent-chat-you = You
@@ -17044,6 +17044,10 @@ agent-chat-waiting = { $agent } is waiting for your reply
 agent-chat-waiting-generic = Agent is waiting for your reply
 agent-chat-empty = Local only — messages stay between you and connected MCP agents, never sent to in-world chat.
 agent-chat-too-long = Message is too long (max { $max } bytes).
+agent-chat-toggle-hint = Toggle Agent chat ({ $shortcut })
+agent-chat-to = To:
+agent-chat-all-agents = All agents
+agent-chat-you-to = You → { $agent }
 
 bug-copy-version = Copy viewer version
 
