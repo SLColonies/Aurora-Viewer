@@ -200,21 +200,26 @@ impl BuildTool {
     }
 
     /// LLPanelVolume::getState (indra/newview/llpanelvolume.cpp): "Animated
-    /// Mesh" needs one selected linkset (getRootObjectCount, however many prims
-    /// it has), its root as the primary object, a mesh, and modify rights
-    /// that are not pathfinding-enforced. The other Features need one prim.
-    /// ⬜ Not yet: the Legacy Viewer's triangle limit (canBeAnimatedObject) and
-    /// worn animesh count (canAttachMoreAnimatedObjects).
+    /// Mesh" needs one selected linkset of volumes (getRootObjectCount,
+    /// however many prims it has), its root as the primary object, modify
+    /// rights that are not pathfinding-enforced, and canBeAnimatedObject: the
+    /// linkset's estimated triangles within the region's limit. The root does
+    /// not have to be a mesh: a plain prim root with rigged mesh children is
+    /// a common animesh build, and the flag goes on that root. The other
+    /// Features need one prim.
+    /// ⬜ Not yet: the worn animesh count (canAttachMoreAnimatedObjects).
     pub fn animated_mesh_editable(&self, world: &World) -> bool {
         let Some(idx) = self.selection.first().and_then(|key| world.objects.index_of(key)) else {
             return false;
         };
         let Some(o) = world.objects.get(idx) else { return false };
+        let roots = self.roots(world);
         o.parent_id == 0
-            && o.volume.is_mesh()
-            && self.roots(world).len() == 1
+            && o.pcode == aurora_prim::params::LL_PCODE_VOLUME
+            && roots.len() == 1
             && self.can_modify(world, idx)
             && !super::linking::permanent(world, idx)
+            && self.animesh_triangles_allowed(world, &roots)
     }
 
     fn by_region(world: &World, idxs: &[usize]) -> HashMap<RegionHandle, Vec<u32>> {

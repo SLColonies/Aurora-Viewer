@@ -26,11 +26,14 @@ impl BuildTool {
     /// and linking use the same mesh headers, without asset reads or GPU waits.
     pub fn refresh_link_geometry(&mut self, world: &World, scene: &Scene) {
         self.link_triangles.clear();
-        if !self
-            .selection
-            .iter()
-            .filter_map(|key| world.objects.index_of(key))
-            .any(|i| animated(world, root_of(world, i)))
+        // Linking an animesh, or the Features panel's Animated Mesh checkbox
+        // on one selected linkset (LLVOVolume::canBeAnimatedObject).
+        if self.roots(world).len() != 1
+            && !self
+                .selection
+                .iter()
+                .filter_map(|key| world.objects.index_of(key))
+                .any(|i| animated(world, root_of(world, i)))
         {
             return;
         }
@@ -52,6 +55,14 @@ impl BuildTool {
         if !roots.iter().any(|&i| animated(world, i)) {
             return true;
         }
+        self.animesh_triangles_allowed(world, roots)
+    }
+
+    /// LLVOVolume::canBeAnimatedObject (indra/newview/llvovolume.cpp): the
+    /// summed getEstTrianglesMax of every prim of the linksets, where a prim
+    /// that is not a mesh counts 0, stays within the agent region's
+    /// AnimatedObjectMaxTris. A mesh whose header has not arrived counts 0.
+    pub(super) fn animesh_triangles_allowed(&self, world: &World, roots: &[usize]) -> bool {
         let triangles: f32 = roots
             .iter()
             .flat_map(|&i| members(world, i))

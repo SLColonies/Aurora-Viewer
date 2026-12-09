@@ -1706,3 +1706,39 @@ fn animated_mesh_checkbox_takes_a_whole_linkset_like_the_legacy_panel() {
     tool.click_select(&mut world, &settings, Some(child), false);
     assert!(!tool.animated_mesh_editable(&world));
 }
+
+#[test]
+fn animated_mesh_checkbox_takes_a_prim_root_with_a_rigged_mesh_child() {
+    use crate::ui::context::flags::{OBJECT_MODIFY, OBJECT_MOVE};
+    use aurora_net::NetCommand;
+    use aurora_net::build::BuildCmd;
+    use aurora_prim::extra::{EXTENDED_MESH_ANIMATED, PARAMS_EXTENDED_MESH};
+    let (mut world, mut tool, settings, [root, child, _]) = mesh_linkset_fixture(OBJECT_MODIFY | OBJECT_MOVE);
+    // An invisible box root, the rigged mesh linked to it as a child: the
+    // Legacy Viewer has no root-is-mesh rule (LLVOVolume::canBeAnimatedObject).
+    let o = world.objects.get_mut(root).unwrap();
+    o.volume.sculpt = None;
+    o.extra.sculpt = None;
+    assert!(!world.objects.get(root).unwrap().volume.is_mesh());
+    world.regions.get_mut(&world.main_region.unwrap()).unwrap().animated_object_max_tris = 100;
+    tool.click_select(&mut world, &settings, Some(child), false);
+    assert_eq!(tool.selection.first().and_then(|k| world.objects.index_of(k)), Some(root));
+    assert!(tool.animated_mesh_editable(&world));
+
+    // Ticking it sets the extended mesh parameter on the prim root.
+    tool.out.clear();
+    tool.set_extra(&mut world, root, super::edits::Extra::ExtendedMesh(Some(EXTENDED_MESH_ANIMATED)));
+    let root_local = world.objects.get(root).unwrap().key.local_id;
+    assert!(matches!(
+        tool.out.as_slice(),
+        [NetCommand::Build(BuildCmd::SetExtraParam { local_id, param_type: PARAMS_EXTENDED_MESH, in_use: true, data, .. })]
+            if *local_id == root_local && data == &aurora_prim::extra::pack_extended_mesh(EXTENDED_MESH_ANIMATED)
+    ));
+
+    // The linkset's estimated triangles over the region's limit grey it out.
+    let mesh = world.objects.get(child).unwrap().volume.sculpt.unwrap().texture;
+    tool.link_triangles.insert(mesh, 150.0);
+    assert!(!tool.animated_mesh_editable(&world));
+    tool.link_triangles.insert(mesh, 90.0);
+    assert!(tool.animated_mesh_editable(&world));
+}
