@@ -10,6 +10,7 @@ pub mod audit;
 pub mod auth;
 pub mod bridge;
 pub mod events;
+pub mod human_chat;
 pub mod lease;
 pub mod lsd;
 pub mod lsl_lint;
@@ -28,6 +29,9 @@ pub use bridge::{
     RollbackAction, ViewerRequest, ViewerResponse, create_bridge_channels,
 };
 pub use events::{EventBus, EventFilter, KNOWN_EVENT_SOURCES, McpEvent};
+pub use human_chat::{
+    ChatAuthor, HumanChat, HumanChatMessage, HumanChatSnapshot, MAX_HUMAN_CHAT_MESSAGE_BYTES, MAX_HUMAN_CHAT_MESSAGES, UnreadInboxSummary,
+};
 pub use lease::{ControlView, HumanMode, LeaseManager, LeaseSnapshot, QueuedAgent};
 pub use lsd::LinksetDataStore;
 pub use policy::{ApprovalQueue, McpPolicy, PendingApprovalView, PolicyMode, destructive_hints_enabled};

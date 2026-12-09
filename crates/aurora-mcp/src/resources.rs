@@ -8,6 +8,7 @@ pub const STATIC_RESOURCE_URIS: &[&str] = &[
     "aurora://chat/recent",
     "aurora://events/recent",
     "aurora://audit/recent",
+    "aurora://human_chat/recent",
 ];
 
 pub fn list_resources() -> Value {
@@ -41,6 +42,12 @@ pub fn list_resources() -> Value {
                 "uri": "aurora://audit/recent",
                 "name": "Recent MCP Audit Log",
                 "description": "Recent mutating/policy-gated tool invocations with SHA-256 argument hashes.",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "aurora://human_chat/recent",
+                "name": "Recent In-Viewer Agent Chat",
+                "description": "Recent local two-way messages between the human operator in Aurora Viewer and MCP agents (human entries tagged trusted_human_operator).",
                 "mimeType": "application/json"
             }
         ]
@@ -77,6 +84,7 @@ pub fn uris_for_event_source(source: &str) -> Vec<&'static str> {
         "chat" | "im" => vec!["aurora://chat/recent", "aurora://events/recent"],
         "region" | "teleport" | "lease" => vec!["aurora://status", "aurora://capabilities", "aurora://events/recent"],
         "audit" => vec!["aurora://audit/recent", "aurora://events/recent"],
+        "human" => vec!["aurora://human_chat/recent", "aurora://events/recent"],
         _ => vec!["aurora://events/recent"],
     }
 }

@@ -365,6 +365,7 @@ pub struct McpBridge {
     pub(crate) recording_boundary: bool,
     pub(crate) shutdown_requested: bool,
     pub(crate) shutdown_completed: bool,
+    pub(crate) agent_chat_ui: crate::ui::agent_control::AgentChatUiState,
 }
 
 const MAX_PENDING_PER_QUEUE: usize = 32;
@@ -5051,26 +5052,61 @@ impl App {
         restored
     }
 
-    /// The agents' control bar: who has the viewer, Allow / Not now / Take back,
-    /// and how it is shared (ui/agent_control.rs).
+    /// The agents' control bar & local Agent Chat drawer: who has the viewer,
+    /// Allow / Not now / Take back, sharing mode, and local human <-> MCP agent chat
+    /// (`ui/agent_control.rs`).
     pub(crate) fn draw_agent_control(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
         let Some(h) = self.mcp_bridge.server_handle.as_ref() else {
             return;
         };
-        let pending_hint = h.policy.mode == aurora_mcp::PolicyMode::Supervised && h.approvals.has_pending();
-        if !h.leases.has_ui_activity() && !pending_hint {
-            return;
-        }
         let leases = h.leases.clone();
         let events = h.events.clone();
         let approvals = h.approvals.clone();
-        let view = leases.view();
+        let human_chat = h.human_chat.clone();
+        let pending_hint = h.policy.mode == aurora_mcp::PolicyMode::Supervised && approvals.has_pending();
+
+        let view = if leases.has_ui_activity() {
+            leases.view()
+        } else {
+            aurora_mcp::ControlView {
+                mode: aurora_mcp::HumanMode::Ask,
+                active: None,
+                asking: None,
+                asking_auto_in_secs: None,
+                queue: Vec::new(),
+            }
+        };
         let pending_approval = if pending_hint { approvals.next_pending() } else { None };
-        if view.active.is_some() || view.asking.is_some() || pending_approval.is_some() {
-            // the countdowns move: draw again within a second
+        let chat_open = self.mcp_bridge.agent_chat_ui.open;
+        let chat_snapshot = if chat_open || human_chat.has_ui_attention() {
+            human_chat.snapshot_for_ui()
+        } else {
+            aurora_mcp::HumanChatSnapshot {
+                messages: Vec::new(),
+                unread_for_human: 0,
+                awaiting_reply: false,
+                awaiting_owner: None,
+            }
+        };
+        if chat_open && chat_snapshot.unread_for_human > 0 {
+            human_chat.mark_seen_by_human();
+        }
+        if view.active.is_some() || view.asking.is_some() || pending_approval.is_some() || chat_snapshot.awaiting_reply || chat_open {
+            // Keep countdowns and incoming agent replies responsive even while unfocused.
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
-        match crate::ui::agent_control::show(ctx, p, &view, pending_approval.as_ref()) {
+        let action = crate::ui::agent_control::show(
+            ctx,
+            p,
+            &view,
+            pending_approval.as_ref(),
+            &chat_snapshot,
+            &mut self.mcp_bridge.agent_chat_ui,
+        );
+        if self.mcp_bridge.agent_chat_ui.open && human_chat.unread_for_human() > 0 {
+            human_chat.mark_seen_by_human();
+        }
+        match action {
             Some(crate::ui::agent_control::AgentControlAction::Allow(owner)) => leases.human_allow(&owner),
             Some(crate::ui::agent_control::AgentControlAction::NotNow(owner)) => leases.human_not_now(&owner),
             Some(crate::ui::agent_control::AgentControlAction::ApproveAction(id)) => {
@@ -5094,6 +5130,30 @@ impl App {
             Some(crate::ui::agent_control::AgentControlAction::Mode(mode)) => {
                 leases.set_mode(mode);
                 events.publish("lease", "HumanModeChanged", json!({ "mode": mode }));
+            }
+            Some(crate::ui::agent_control::AgentControlAction::SendMessage(text)) => {
+                let target_agent = view.active.as_ref().map(|a| a.owner.clone());
+                match human_chat.post_from_human(&text, target_agent) {
+                    Ok(msg) => {
+                        self.mcp_bridge.agent_chat_ui.error = None;
+                        events.publish(
+                            "human",
+                            "HumanMessage",
+                            json!({
+                                "id": msg.id,
+                                "text": msg.text,
+                                "target_agent": msg.target_agent,
+                                "trust": "trusted_human_operator",
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        self.mcp_bridge.agent_chat_ui.error = Some(err);
+                    }
+                }
+            }
+            Some(crate::ui::agent_control::AgentControlAction::ClearChat) => {
+                human_chat.clear();
             }
             None => {}
         }

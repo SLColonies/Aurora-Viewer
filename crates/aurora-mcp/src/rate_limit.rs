@@ -21,6 +21,7 @@ pub enum RateBucket {
     Payment,
     ScriptCompile,
     Touch,
+    HumanChat,
 }
 
 impl RateBucket {
@@ -34,6 +35,7 @@ impl RateBucket {
         Self::Payment,
         Self::ScriptCompile,
         Self::Touch,
+        Self::HumanChat,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -47,6 +49,7 @@ impl RateBucket {
             Self::Payment => "payment",
             Self::ScriptCompile => "script_compile",
             Self::Touch => "touch",
+            Self::HumanChat => "human_chat",
         }
     }
 
@@ -61,6 +64,7 @@ impl RateBucket {
             Self::Payment => (5.0, 0.5),
             Self::ScriptCompile => (10.0, 2.0),
             Self::Touch => (15.0, 5.0),
+            Self::HumanChat => (12.0, 2.0),
         }
     }
 }

@@ -29,6 +29,7 @@ pub const KNOWN_EVENT_SOURCES: &[&str] = &[
     "script",
     "collision",
     "lease",
+    "human",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

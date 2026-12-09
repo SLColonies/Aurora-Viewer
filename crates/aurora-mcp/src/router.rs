@@ -7,6 +7,7 @@ use crate::bridge::{
     McpRequestEnvelope, PrimTransformSpec, RollbackAction, ViewerRequest, ViewerResponse,
 };
 use crate::events::{EventBus, EventFilter, KNOWN_EVENT_SOURCES};
+use crate::human_chat::{HumanChat, MAX_HUMAN_CHAT_MESSAGE_BYTES};
 use crate::lease::{DEFAULT_LEASE_SECONDS, LeaseManager};
 use crate::lsd;
 use crate::policy::{self, ApprovalCheck, ApprovalQueue, McpPolicy, PolicyMode};
@@ -116,6 +117,7 @@ pub struct McpRouter {
     pub rate_limiter: Arc<RateLimiter>,
     pub policy: Arc<McpPolicy>,
     pub approvals: Arc<ApprovalQueue>,
+    pub human_chat: Arc<HumanChat>,
     pub audit: Arc<AuditLog>,
     pub profile: McpProfile,
     audit_all: bool,
@@ -140,6 +142,7 @@ impl McpRouter {
             rate_limiter: Arc::new(RateLimiter::from_env()),
             policy,
             approvals: Arc::new(ApprovalQueue::new()),
+            human_chat: Arc::new(HumanChat::new()),
             audit: Arc::new(AuditLog::from_env()),
             profile,
             audit_all,
@@ -337,6 +340,7 @@ impl McpRouter {
         match result {
             Ok(mut content_blocks) => {
                 apply_trust_tagging(name, &mut content_blocks);
+                apply_human_inbox_hint(&self.human_chat, eff_session, name, &mut content_blocks);
                 if is_mutating || audit_all {
                     self.record_audit(eff_session, name, &args, is_mutating, false, "ok", dur, None);
                 }
@@ -645,6 +649,155 @@ impl McpRouter {
                         "timed_out": true,
                         "session_id": eff_session,
                         "last_seq": self.events.last_seq(),
+                    }))),
+                }
+            }
+
+            // ---- Local Human Operator Chat ----
+            "human_messages_read" => {
+                let since_id = args.get("since_id").and_then(Value::as_u64);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
+                let mark_read = args.get("mark_read").and_then(Value::as_bool).unwrap_or(true);
+                let include_history = args.get("include_history").and_then(Value::as_bool).unwrap_or(false);
+                let (human_msgs, history, used_since, latest_human_id) =
+                    self.human_chat
+                        .read_for_session(eff_session, since_id, limit, mark_read, include_history);
+                let msgs_json: Vec<Value> = human_msgs.iter().map(|m| m.to_json()).collect();
+                let mut payload = json!({
+                    "ok": true,
+                    "session_id": eff_session,
+                    "trust": "trusted_human_operator",
+                    "since_id": used_since,
+                    "latest_human_id": latest_human_id,
+                    "count": msgs_json.len(),
+                    "messages": msgs_json,
+                });
+                if let Some(hist) = history {
+                    payload["history"] = json!(hist.iter().map(|m| m.to_json()).collect::<Vec<_>>());
+                }
+                Ok(text_block(payload))
+            }
+
+            "human_reply" => {
+                self.rate_limiter.check_and_take(RateBucket::HumanChat)?;
+                let text = args
+                    .get("message")
+                    .or_else(|| args.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| McpError::InvalidParams("missing required non-empty 'message'".into()))?;
+                if text.len() > MAX_HUMAN_CHAT_MESSAGE_BYTES {
+                    return Err(McpError::InvalidParams(format!(
+                        "message exceeds {MAX_HUMAN_CHAT_MESSAGE_BYTES}-byte limit ({} bytes)",
+                        text.len()
+                    )));
+                }
+                let owner = args
+                    .get("owner")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.leases.status().map(|s| s.owner))
+                    .unwrap_or_else(|| "agent".to_owned());
+                let msg = self
+                    .human_chat
+                    .post_from_agent(&owner, text, false)
+                    .map_err(McpError::InvalidParams)?;
+                self.events.publish(
+                    "human",
+                    "AgentReply",
+                    json!({
+                        "id": msg.id,
+                        "owner": owner,
+                        "text": msg.text,
+                        "expecting_reply": false,
+                    }),
+                );
+                Ok(text_block(json!({
+                    "ok": true,
+                    "id": msg.id,
+                    "timestamp_ms": msg.timestamp_ms,
+                    "owner": owner,
+                    "text": msg.text,
+                })))
+            }
+
+            "human_ask" => {
+                self.rate_limiter.check_and_take(RateBucket::HumanChat)?;
+                let question = args
+                    .get("question")
+                    .or_else(|| args.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(q) = question
+                    && q.len() > MAX_HUMAN_CHAT_MESSAGE_BYTES
+                {
+                    return Err(McpError::InvalidParams(format!(
+                        "question exceeds {MAX_HUMAN_CHAT_MESSAGE_BYTES}-byte limit ({} bytes)",
+                        q.len()
+                    )));
+                }
+                let owner = args
+                    .get("owner")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.leases.status().map(|s| s.owner))
+                    .unwrap_or_else(|| "agent".to_owned());
+                let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(60_000).clamp(100, 300_000);
+
+                // Snapshot sequence before posting so a concurrent human reply is never missed.
+                let after_seq = self.events.last_seq();
+                let question_id = if let Some(q) = question {
+                    let msg = self.human_chat.post_from_agent(&owner, q, true).map_err(McpError::InvalidParams)?;
+                    self.events.publish(
+                        "human",
+                        "AgentReply",
+                        json!({
+                            "id": msg.id,
+                            "owner": owner,
+                            "text": msg.text,
+                            "expecting_reply": true,
+                        }),
+                    );
+                    Some(msg.id)
+                } else {
+                    None
+                };
+
+                let _waiting_guard = self.human_chat.begin_waiting_for_human(Some(owner.clone()));
+                let filter = EventFilter::source_and_types("human", &["HumanMessage"]);
+                match self.events.wait_for(&filter, after_seq, Duration::from_millis(timeout_ms)).await {
+                    Some(ev) => {
+                        let reply_id = ev.data.get("id").and_then(Value::as_u64);
+                        if let Some(id) = reply_id {
+                            self.human_chat.mark_session_read_through(eff_session, id);
+                        }
+                        Ok(text_block(json!({
+                            "ok": true,
+                            "answered": true,
+                            "timed_out": false,
+                            "trust": "trusted_human_operator",
+                            "session_id": eff_session,
+                            "question_id": question_id,
+                            "reply": {
+                                "id": reply_id,
+                                "timestamp_ms": ev.timestamp_ms,
+                                "text": ev.data.get("text").cloned().unwrap_or(Value::Null),
+                                "target_agent": ev.data.get("target_agent").cloned().unwrap_or(Value::Null),
+                            },
+                        })))
+                    }
+                    None => Ok(text_block(json!({
+                        "ok": true,
+                        "answered": false,
+                        "timed_out": true,
+                        "session_id": eff_session,
+                        "question_id": question_id,
                     }))),
                 }
             }
@@ -3605,6 +3758,7 @@ impl McpRouter {
             },
             "human_mode": lease_view.mode,
             "active_lease_owner": lease_view.active.as_ref().map(|l| l.owner.clone()),
+            "unread_human_messages": self.human_chat.unread_inbox_summary(session_id).map_or(0, |s| s.unread_count),
             "rate_limits": self.rate_limiter.snapshot(),
             "event_sources": KNOWN_EVENT_SOURCES,
             "subscribed_sources": self.events.session_sources(session_id),
@@ -3673,6 +3827,15 @@ impl McpRouter {
                     "count": entries.len(),
                     "last_seq": last_seq,
                     "entries": entries,
+                })
+            }
+            "aurora://human_chat/recent" => {
+                let snap = self.human_chat.snapshot_for_ui();
+                let msgs: Vec<Value> = snap.messages.iter().map(|m| m.to_json()).collect();
+                json!({
+                    "count": msgs.len(),
+                    "awaiting_reply": snap.awaiting_reply,
+                    "messages": msgs,
                 })
             }
             _ if uri.starts_with("aurora://inventory/") => {
@@ -3916,6 +4079,7 @@ fn rate_bucket_for_tool_name(name: &str, args: &Value) -> Option<RateBucket> {
         "economy_pay_avatar" | "economy_pay_object" => Some(RateBucket::Payment),
         "lsl_write_and_compile" => Some(RateBucket::ScriptCompile),
         "object_touch" => Some(RateBucket::Touch),
+        "human_reply" | "human_ask" => Some(RateBucket::HumanChat),
         _ => None,
     }
 }
@@ -4000,6 +4164,46 @@ fn apply_trust_tagging(name: &str, content_blocks: &mut [Value]) {
 
     if should_tag && let Value::Object(map) = &mut parsed {
         map.entry("trust").or_insert_with(|| json!("untrusted_world_content"));
+        if let Ok(updated) = serde_json::to_string_pretty(&parsed) {
+            block["text"] = Value::String(updated);
+        }
+    }
+}
+
+/// Piggyback a lightweight `_human_inbox` steering notice onto non-chat tool
+/// responses when the local human operator has sent unread messages.
+/// Lock-free no-op when no operator messages have been sent.
+fn apply_human_inbox_hint(human_chat: &HumanChat, session_id: &str, name: &str, content_blocks: &mut [Value]) {
+    if matches!(name, "human_messages_read" | "human_ask") {
+        return;
+    }
+    let Some(summary) = human_chat.unread_inbox_summary(session_id) else {
+        return;
+    };
+    let Some(block) = content_blocks
+        .iter_mut()
+        .rev()
+        .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+    else {
+        return;
+    };
+    let Some(raw_text) = block.get("text").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(raw_text) else {
+        return;
+    };
+    if let Value::Object(map) = &mut parsed {
+        map.insert(
+            "_human_inbox".into(),
+            json!({
+                "unread_count": summary.unread_count,
+                "latest_id": summary.latest_id,
+                "latest_preview": summary.latest_preview,
+                "trust": "trusted_human_operator",
+                "hint": "The local human operator sent a message in Aurora Viewer. Call human_messages_read to read it and human_reply to respond.",
+            }),
+        );
         if let Ok(updated) = serde_json::to_string_pretty(&parsed) {
             block["text"] = Value::String(updated);
         }
@@ -4472,17 +4676,65 @@ fn all_tool_definitions_with_hints(destructive_hints: bool) -> Vec<ToolDefinitio
         },
         ToolDefinition {
             name: "wait_for_event".into(),
-            description: "Block until a matching viewer event arrives (or a matching buffered event exists after cursor) without polling. Available sources: chat, im, teleport, nav, voice, prompt, offer, region, radar, script, collision, lease.".into(),
+            description: "Block until a matching viewer event arrives (or a matching buffered event exists after cursor) without polling. Available sources: chat, im, teleport, nav, voice, prompt, offer, region, radar, script, collision, lease, human.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "sources": { "type": "array", "items": { "type": "string" }, "description": "Event sources to match (defaults to this session's subscriptions, or all if none)" },
                     "source": { "type": "string", "description": "Single source shorthand" },
-                    "event_types": { "type": "array", "items": { "type": "string" }, "description": "Optional exact event type names (e.g. ChatFromSimulator, AgentMovementComplete, WalkFinished)" },
+                    "event_types": { "type": "array", "items": { "type": "string" }, "description": "Optional exact event type names (e.g. ChatFromSimulator, AgentMovementComplete, WalkFinished, HumanMessage)" },
                     "contains": { "type": "string", "description": "Optional case-insensitive substring matched against event type or JSON data" },
                     "match_data": { "type": "object", "description": "Optional exact key/value assertions against event.data fields" },
                     "after": { "type": "integer", "description": "Only match events with seq > after (defaults to session cursor or current latest)" },
                     "timeout_ms": { "type": "integer", "default": 10000, "minimum": 100, "maximum": 120000 },
+                    "session_id": { "type": "string" }
+                }
+            }),
+            output_schema: None,
+            annotations: None,
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "human_messages_read".into(),
+            description: "Read local messages typed by the human operator in Aurora Viewer's in-viewer Agent Chat box (trust: trusted_human_operator; never sent to Second Life; no control lease required).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "since_id": { "type": "integer", "description": "Only return human messages with id > since_id (defaults to this session's unread cursor)" },
+                    "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 100 },
+                    "mark_read": { "type": "boolean", "default": true, "description": "Advance this session's unread cursor after reading" },
+                    "include_history": { "type": "boolean", "default": false, "description": "Also return recent mixed human/agent transcript history" },
+                    "session_id": { "type": "string" }
+                }
+            }),
+            output_schema: None,
+            annotations: None,
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "human_reply".into(),
+            description: "Post a reply or status message into Aurora Viewer's local Agent Chat box so the human operator sees it in-viewer (local only, never sent to in-world chat; no control lease required).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "Message text to show in Aurora Viewer's Agent Chat (max 2048 bytes)" },
+                    "owner": { "type": "string", "description": "Optional display name for this agent (defaults to active lease owner or 'agent')" }
+                },
+                "required": ["message"]
+            }),
+            output_schema: None,
+            annotations: None,
+            in_compact_profile: true,
+        },
+        ToolDefinition {
+            name: "human_ask".into(),
+            description: "Ask the local human operator a question in Aurora Viewer's Agent Chat box (or wait for their next instruction) and block until they press Enter or timeout_ms elapses. Returns the human reply tagged trust: trusted_human_operator. No control lease required.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "Optional question or prompt to display to the human operator before waiting for a reply (max 2048 bytes)" },
+                    "owner": { "type": "string", "description": "Optional display name for this agent (defaults to active lease owner or 'agent')" },
+                    "timeout_ms": { "type": "integer", "default": 60000, "minimum": 100, "maximum": 300000 },
                     "session_id": { "type": "string" }
                 }
             }),
@@ -6947,6 +7199,8 @@ const LOCAL_STATE_MUTATING_TOOLS: &[&str] = &[
     "viewer_control_release",
     "events_subscribe",
     "events_unsubscribe",
+    "human_reply",
+    "human_ask",
 ];
 
 const DESTRUCTIVE_TOOLS: &[&str] = &[
@@ -7018,6 +7272,9 @@ const LOCAL_ONLY_TOOLS: &[&str] = &[
     "events_unsubscribe",
     "events_read",
     "wait_for_event",
+    "human_messages_read",
+    "human_reply",
+    "human_ask",
     "settings_query",
     "setting_get",
     "setting_set",
@@ -7150,6 +7407,43 @@ fn output_schema_for(name: &str) -> Option<Value> {
                 "trust": { "type": "string" }
             },
             "required": ["ok", "matched", "last_seq"]
+        })),
+        "human_messages_read" => Some(json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "session_id": { "type": "string" },
+                "trust": { "type": "string" },
+                "since_id": { "type": "integer" },
+                "latest_human_id": { "type": "integer" },
+                "count": { "type": "integer" },
+                "messages": { "type": "array" },
+                "history": { "type": "array" }
+            },
+            "required": ["ok", "trust", "count", "messages"]
+        })),
+        "human_reply" => Some(json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "id": { "type": "integer" },
+                "timestamp_ms": { "type": "integer" },
+                "owner": { "type": "string" },
+                "text": { "type": "string" }
+            },
+            "required": ["ok", "id", "owner", "text"]
+        })),
+        "human_ask" => Some(json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "answered": { "type": "boolean" },
+                "timed_out": { "type": "boolean" },
+                "trust": { "type": "string" },
+                "question_id": { "type": ["integer", "null"] },
+                "reply": { "type": "object" }
+            },
+            "required": ["ok", "answered", "timed_out"]
         })),
         "raycast" => Some(json!({
             "type": "object",
@@ -7298,7 +7592,7 @@ mod tests {
     #[test]
     fn mcp_router_exposes_legacy_and_aurora_tools() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 161, "expected 161 total tools (43 Legacy + 118 Aurora-native)");
+        assert_eq!(defs.len(), 164, "expected 164 total tools (43 Legacy + 121 Aurora-native)");
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         // Verify all 43 Legacy Viewer compatibility tools
         for legacy in [
@@ -7938,7 +8232,7 @@ mod tests {
     #[test]
     fn every_tool_annotation_matches_requires_lease_and_dry_run_support() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 161);
+        assert_eq!(defs.len(), 164);
         for def in &defs {
             let ann = def
                 .annotations
@@ -8260,6 +8554,135 @@ mod tests {
                 "{tool} must be trust-tagged"
             );
         }
+
+        drop(router);
+        let _ = responder.await;
+    }
+
+    #[tokio::test]
+    async fn human_chat_tools_trust_inbox_hold_and_ask_work() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let router = Arc::new(
+            McpRouter::new(tx, McpProfile::All)
+                .with_policy(Arc::new(McpPolicy::default()))
+                .with_rate_limiter(Arc::new(RateLimiter::new(true, 1.0))),
+        );
+        let responder = tokio::spawn(async move {
+            while let Some(env) = rx.recv().await {
+                let _ = env.reply_tx.send(Ok(ViewerResponse::Json(json!({ "connected": true }))));
+            }
+        });
+
+        // 1. Works even in Hold mode without a control lease.
+        router.leases.set_mode(crate::lease::HumanMode::Hold);
+        let human_msg = router
+            .human_chat
+            .post_from_human("Check the roof please", None)
+            .expect("human post");
+        router.events.publish(
+            "human",
+            "HumanMessage",
+            json!({
+                "id": human_msg.id,
+                "text": human_msg.text,
+                "target_agent": human_msg.target_agent,
+                "trust": "trusted_human_operator",
+            }),
+        );
+
+        // 2. Active tool call receives piggybacked _human_inbox notice & capabilities count.
+        let caps = router.call_tool_in_session("agent-1", "capabilities", json!({})).await;
+        assert_eq!(caps["isError"], json!(false), "{caps}");
+        assert_eq!(caps["structuredContent"]["unread_human_messages"], json!(1));
+        assert_eq!(caps["structuredContent"]["_human_inbox"]["unread_count"], json!(1));
+        assert_eq!(caps["structuredContent"]["_human_inbox"]["trust"], json!("trusted_human_operator"));
+
+        // 3. human_messages_read returns trusted_human_operator (never untrusted_world_content) and clears unread for agent-1.
+        let read = router.call_tool_in_session("agent-1", "human_messages_read", json!({})).await;
+        assert_eq!(read["isError"], json!(false), "{read}");
+        assert_eq!(read["structuredContent"]["trust"], json!("trusted_human_operator"));
+        assert_eq!(read["structuredContent"]["count"], json!(1));
+        assert_eq!(read["structuredContent"]["messages"][0]["text"], json!("Check the roof please"));
+        assert!(read["structuredContent"].get("_human_inbox").is_none());
+
+        // Subsequent tool call for agent-1 no longer carries _human_inbox.
+        let caps2 = router.call_tool_in_session("agent-1", "capabilities", json!({})).await;
+        assert_eq!(caps2["structuredContent"]["unread_human_messages"], json!(0));
+        assert!(caps2["structuredContent"].get("_human_inbox").is_none());
+
+        // 4. human_reply posts back to UI without requiring a lease.
+        let reply = router
+            .call_tool_in_session(
+                "agent-1",
+                "human_reply",
+                json!({ "owner": "inspector", "message": "Checking the roof now." }),
+            )
+            .await;
+        assert_eq!(reply["isError"], json!(false), "{reply}");
+        assert_eq!(reply["structuredContent"]["owner"], json!("inspector"));
+        assert_eq!(router.human_chat.unread_for_human(), 1);
+
+        // 5. events_read on source "human" is NOT tagged untrusted_world_content.
+        let evs = router
+            .call_tool_in_session("agent-1", "events_read", json!({ "sources": ["human"], "after": 0 }))
+            .await;
+        assert_eq!(evs["isError"], json!(false), "{evs}");
+        assert!(
+            evs["structuredContent"].get("trust").is_none(),
+            "human events must not be tagged untrusted_world_content: {evs}"
+        );
+
+        // 6. human_ask posts question, sets awaiting state, and returns human reply race-freely.
+        let router_ask = router.clone();
+        let ask_task = tokio::spawn(async move {
+            router_ask
+                .call_tool_in_session(
+                    "agent-1",
+                    "human_ask",
+                    json!({ "owner": "inspector", "question": "Should I delete the cube?", "timeout_ms": 5000 }),
+                )
+                .await
+        });
+
+        // Wait briefly for human_ask to enter awaiting_reply state, then answer as human.
+        for _ in 0..50 {
+            if router.human_chat.is_awaiting_reply() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(router.human_chat.is_awaiting_reply());
+
+        let answer = router.human_chat.post_from_human("Yes, delete it", None).unwrap();
+        router.events.publish(
+            "human",
+            "HumanMessage",
+            json!({
+                "id": answer.id,
+                "text": answer.text,
+                "target_agent": answer.target_agent,
+                "trust": "trusted_human_operator",
+            }),
+        );
+
+        let ask_res = ask_task.await.unwrap();
+        assert_eq!(ask_res["isError"], json!(false), "{ask_res}");
+        assert_eq!(ask_res["structuredContent"]["answered"], json!(true));
+        assert_eq!(ask_res["structuredContent"]["timed_out"], json!(false));
+        assert_eq!(ask_res["structuredContent"]["trust"], json!("trusted_human_operator"));
+        assert_eq!(ask_res["structuredContent"]["reply"]["text"], json!("Yes, delete it"));
+        assert!(!router.human_chat.is_awaiting_reply());
+        // Already marked read for agent-1 so no stale _human_inbox notice appears.
+        assert_eq!(router.human_chat.unread_inbox_summary("agent-1"), None);
+
+        // 7. human_ask times out cleanly when no answer arrives.
+        let timed = router
+            .call_tool_in_session("agent-1", "human_ask", json!({ "timeout_ms": 120 }))
+            .await;
+        assert_eq!(timed["isError"], json!(false), "{timed}");
+        assert_eq!(timed["structuredContent"]["answered"], json!(false));
+        assert_eq!(timed["structuredContent"]["timed_out"], json!(true));
+        assert!(!router.human_chat.is_awaiting_reply());
 
         drop(router);
         let _ = responder.await;

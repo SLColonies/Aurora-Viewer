@@ -16828,6 +16828,16 @@ agent-control-waiting = 待機中: { $agents }
 agent-control-mode-ask = 確認する
 agent-control-mode-auto = 許可する
 agent-control-mode-hold = 保留
+agent-chat-toggle = エージェント
+agent-chat-title = エージェントチャット
+agent-chat-placeholder = エージェントへの質問や指示を入力…
+agent-chat-send = 送信
+agent-chat-clear = クリア
+agent-chat-you = あなた
+agent-chat-waiting = { $agent } が返信を待っています
+agent-chat-waiting-generic = エージェントが返信を待っています
+agent-chat-empty = ローカル専用 — このメッセージは接続中のMCPエージェントとのみ共有され、ワールド内のチャットには送信されません。
+agent-chat-too-long = メッセージが長すぎます（最大 { $max } バイト）。
 
 bug-copy-version = ビューアーのバージョンをコピー
 
