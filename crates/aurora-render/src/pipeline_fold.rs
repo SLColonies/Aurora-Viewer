@@ -148,6 +148,17 @@ pub(super) mod more {
     /// The probes' set: `probe_set.enabled`.
     pub const PROBES: u32 = 64;
     pub const ALL: u32 = 127;
+    /// The groups folded when `AURORA_PIPELINE_FOLD_MORE` is not set.
+    ///
+    /// On macOS, FEATURES and FOG stay uniforms. Folded, either one makes
+    /// Apple's Metal compiler service crash (an LLVM fatal error in
+    /// `MCObjectStreamer::emitInstruction`, SIGABRT in MTLCompilerService) on an
+    /// Apple M4 Max (AGXMetalG16X). wgpu then reports
+    /// XPC_ERROR_CONNECTION_INTERRUPTED for `opaque`, `opaque 2s`, `mask`,
+    /// `mask 2s`, `blend once`, `terrain` and `terrain pbr`, and the world goes
+    /// black a moment after it first draws. Bisected with this variable: every
+    /// other group folds cleanly there. An explicit mask still folds them.
+    pub const DEFAULT: u32 = if cfg!(target_os = "macos") { ALL & !(FEATURES | FOG) } else { ALL };
 }
 
 /// `AURORA_PIPELINE_FOLD_MORE`: the groups of [`more`] that are folded.
@@ -169,7 +180,8 @@ impl More {
         };
         let groups = match mask {
             "off" => 0,
-            mask => u32::from_str_radix(mask.trim_start_matches("0x"), 16).map_or(more::ALL, |m| m & more::ALL),
+            "" => more::DEFAULT,
+            mask => u32::from_str_radix(mask.trim_start_matches("0x"), 16).map_or(more::DEFAULT, |m| m & more::ALL),
         };
         Self { groups, alternate }
     }
@@ -831,17 +843,20 @@ mod tests {
 
     #[test]
     fn the_other_switches_are_asked_for_by_groups() {
-        assert_eq!(More::parse(None).groups, more::ALL);
+        assert_eq!(More::parse(None).groups, more::DEFAULT);
+        // macOS leaves the two groups Apple's compiler crashes on to the uniforms
+        assert_eq!(more::DEFAULT & (more::FEATURES | more::FOG) == 0, cfg!(target_os = "macos"));
+        assert_eq!(more::DEFAULT | more::FEATURES | more::FOG, more::ALL);
         assert_eq!(More::parse(Some(" off ")).groups, 0);
         assert_eq!(More::parse(Some("41")).groups, more::MODES | more::PROBES);
         assert_eq!(More::parse(Some("0x1ff")).groups, more::ALL);
         assert_eq!(More::parse(Some("ff")).groups, more::ALL);
-        assert_eq!(More::parse(Some("what")).groups, more::ALL);
+        assert_eq!(More::parse(Some("what")).groups, more::DEFAULT);
         let at = |s: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
         assert!(!More::parse(Some("3")).alternate && More::parse(Some("3")).groups(at(10)) == 3);
         // the alternation: the first folding alone on the seconds
         // `AURORA_PIPELINE_FOLD=alt` draws generic
-        for (text, groups) in [("alt", more::ALL), ("alt:22", 0x22), ("alt:off", 0)] {
+        for (text, groups) in [("alt", more::DEFAULT), ("alt:22", 0x22), ("alt:off", 0)] {
             let asked = More::parse(Some(text));
             assert!(asked.alternate, "{text}");
             assert!((10..15).all(|s| asked.groups(at(s)) == 0), "{text}");
