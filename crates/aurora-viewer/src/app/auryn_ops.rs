@@ -51,6 +51,8 @@ impl App {
                 OpsAction::AskAbout { title, question } => self.ops_ask_about(&title, &question),
                 OpsAction::TalkTo(agent) => self.ops_talk_to(&agent),
                 OpsAction::OpenSession { session_id, title } => self.ops_open_session(ctx, &session_id, &title),
+                OpsAction::DraftIm { request } => self.ops_draft_im(&request),
+                OpsAction::OfferTeleport { avatar_key } => self.ops_offer_teleport(&avatar_key),
             }
         }
         self.ops_eyepiece();
@@ -91,6 +93,28 @@ impl App {
         }
         self.ops_open_chat(&agent);
         self.mcp_bridge.agent_chat_ui.draft = format!("[re: {title}] ");
+    }
+
+    /// "Draft IM" on a Desk player: Samuel's request goes to the agent as
+    /// his own message, and the chat opens for its answer. The agent drafts;
+    /// nothing is sent to the player.
+    fn ops_draft_im(&mut self, request: &str) {
+        let agent = self.settings.auryn_ops.agent_name.clone();
+        if let Some(h) = self.mcp_bridge.server_handle.as_ref()
+            && let Err(e) = h.human_chat.post_from_human(request, (!agent.is_empty()).then(|| agent.clone()))
+        {
+            log::warn!("auryn ops: draft request not sent to the agent chat: {e}");
+        }
+        self.ops_open_chat(&agent);
+    }
+
+    /// The viewer's own teleport-offer box, as the People menu opens it:
+    /// Samuel writes the message and sends it.
+    fn ops_offer_teleport(&mut self, avatar_key: &str) {
+        match avatar_key.parse::<uuid::Uuid>() {
+            Ok(id) => self.on_ctx_action(crate::ui::context::CtxAction::OfferTeleport(id)),
+            Err(_) => log::warn!("auryn ops: a Desk row's avatar does not read"),
+        }
     }
 
     fn ops_open_session(&mut self, ctx: &egui::Context, session_id: &str, title: &str) {
