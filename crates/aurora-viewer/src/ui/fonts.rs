@@ -20,14 +20,16 @@
 //! assets/fonts/LICENSE-*.txt); installed
 //! system fonts are listed too. PromptFont (SIL OFL) draws the game
 //! controller pictograms of Game Controls, in a family of its own.
-//! Characters none of them has come from the system's fonts (`fallback`).
-//! Small capitals that Inter lacks come from the embedded Noto Sans, which
-//! is installed behind every chosen face.
+//! Characters none of them has come from the system's fonts (`fallback`),
+//! except N'Ko, drawn like the Legacy Viewer with DejaVu Sans's glyphs
+//! (`nko`). Small capitals that Inter lacks come from the embedded Noto
+//! Sans, which is installed behind every chosen face.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Once, OnceLock};
 
 pub mod fallback;
+pub mod nko;
 pub mod preview;
 
 pub const INTER: &str = "Inter";
@@ -485,6 +487,8 @@ fn install(ctx: &egui::Context, definitions: egui::FontDefinitions) {
         data.insert_temp(egui::Id::unique(INSTALLED_ID), frame);
     });
     let scale = scale(ctx);
+    let shift = definitions.font_data.get(MAIN).map_or(0.0, |face| face.tweak.y_offset_factor);
+    nko::install(ctx, scale, shift);
     let mut scaled = definitions;
     for face in scaled.font_data.values_mut() {
         let face = Arc::make_mut(face);
