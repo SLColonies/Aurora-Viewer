@@ -877,9 +877,13 @@ impl McpRouter {
             }
 
             "im_session_join" => {
-                let session_id = parse_opt_uuid(args, "session_id")?
-                    .ok_or_else(|| McpError::InvalidParams("session_id is required".into()))?;
-                let name = args.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                let session_id =
+                    parse_opt_uuid(args, "session_id")?.ok_or_else(|| McpError::InvalidParams("session_id is required".into()))?;
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let resp = self
                     .send_to_viewer(lease_id, ViewerRequest::ImSessionJoin { session_id, name }, 20_000)
                     .await?;
@@ -1592,9 +1596,21 @@ impl McpRouter {
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("list").to_string();
                 let agent_id = args.get("agent_id").and_then(Value::as_str).map(str::to_string);
                 let all_estates = args.get("all_estates").and_then(Value::as_bool).unwrap_or(false);
-                let lease = if action == "list" { None } else { args.get("lease_id").and_then(Value::as_str).map(str::to_string) };
+                let lease = if action == "list" {
+                    None
+                } else {
+                    args.get("lease_id").and_then(Value::as_str).map(str::to_string)
+                };
                 let resp = self
-                    .send_to_viewer(lease, ViewerRequest::EstateAccess { action, agent_id, all_estates }, 10_000)
+                    .send_to_viewer(
+                        lease,
+                        ViewerRequest::EstateAccess {
+                            action,
+                            agent_id,
+                            all_estates,
+                        },
+                        10_000,
+                    )
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -1605,24 +1621,47 @@ impl McpRouter {
             "follow_avatar" => {
                 let agent_id = parse_opt_uuid(args, "agent_id")?.ok_or_else(|| McpError::InvalidParams("agent_id is required".into()))?;
                 let follow = args.get("follow").and_then(Value::as_bool).unwrap_or(true);
-                let resp = self.send_to_viewer(lease_id, ViewerRequest::FollowAvatar { agent_id, follow }, 10_000).await?;
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::FollowAvatar { agent_id, follow }, 10_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
             "gesture_write" => {
                 let item_id = parse_opt_uuid(args, "item_id")?;
-                let name = args.get("name").and_then(Value::as_str).unwrap_or("Auryn gesture").trim().chars().take(63).collect::<String>();
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Auryn gesture")
+                    .trim()
+                    .chars()
+                    .take(63)
+                    .collect::<String>();
                 let activate = args.get("activate").and_then(Value::as_bool).unwrap_or(true);
                 let spec = json!({
                     "trigger": args.get("trigger").cloned().unwrap_or(Value::Null),
                     "replacement": args.get("replacement").cloned().unwrap_or(Value::Null),
                     "steps": args.get("steps").cloned().unwrap_or(json!([])),
                 });
-                let resp = self.send_to_viewer(lease_id, ViewerRequest::GestureWrite { item_id, name, spec, activate }, 10_000).await?;
+                let resp = self
+                    .send_to_viewer(
+                        lease_id,
+                        ViewerRequest::GestureWrite {
+                            item_id,
+                            name,
+                            spec,
+                            activate,
+                        },
+                        10_000,
+                    )
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
             "group_leave" => {
-                let group_id = parse_opt_uuid(args, "group_id")?.ok_or_else(|| McpError::InvalidParams("group_id (from groups_list) is required".into()))?;
-                let resp = self.send_to_viewer(lease_id, ViewerRequest::GroupLeave { group_id }, 10_000).await?;
+                let group_id = parse_opt_uuid(args, "group_id")?
+                    .ok_or_else(|| McpError::InvalidParams("group_id (from groups_list) is required".into()))?;
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::GroupLeave { group_id }, 10_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
             "set_display_name" => {
@@ -1630,7 +1669,9 @@ impl McpRouter {
                 if name.is_empty() || name.chars().count() > 31 {
                     return Err(McpError::InvalidParams("name: 1 to 31 characters".into()));
                 }
-                let resp = self.send_to_viewer(lease_id, ViewerRequest::SetDisplayName { name }, 10_000).await?;
+                let resp = self
+                    .send_to_viewer(lease_id, ViewerRequest::SetDisplayName { name }, 10_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
             "profile_update" => {
@@ -1640,7 +1681,13 @@ impl McpRouter {
                 let resp = self
                     .send_to_viewer(
                         lease_id,
-                        ViewerRequest::ProfileUpdate { about: s("about"), first_life: s("first_life"), image_id, first_life_image_id, profile_url: s("profile_url") },
+                        ViewerRequest::ProfileUpdate {
+                            about: s("about"),
+                            first_life: s("first_life"),
+                            image_id,
+                            first_life_image_id,
+                            profile_url: s("profile_url"),
+                        },
                         10_000,
                     )
                     .await?;
@@ -3070,9 +3117,15 @@ impl McpRouter {
                     _ => Vec::new(),
                 };
                 if to.is_empty() {
-                    return Err(McpError::InvalidParams("to: one resident's key, or a list of them, is required".into()));
+                    return Err(McpError::InvalidParams(
+                        "to: one resident's key, or a list of them, is required".into(),
+                    ));
                 }
-                let message = args.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                let message = args
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let resp = self
                     .send_to_viewer(lease_id, ViewerRequest::TeleportOfferSend { to, message }, 5_000)
                     .await?;
@@ -3080,7 +3133,11 @@ impl McpRouter {
             }
 
             "typing_set" => {
-                let on = args.get("on").or_else(|| args.get("typing")).and_then(Value::as_bool).unwrap_or(true);
+                let on = args
+                    .get("on")
+                    .or_else(|| args.get("typing"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let to = args.get("to").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
                 let seconds = args.get("seconds").and_then(Value::as_f64).unwrap_or(60.0) as f32;
                 let resp = self

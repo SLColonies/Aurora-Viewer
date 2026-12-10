@@ -191,7 +191,10 @@ impl Scene {
         // that leaves a face out): an avatar the simulator has knee-deep in
         // water must not be drawn standing on it. Steps at or below the
         // contact still refine each foot.
-        let contact_floor = frame.contact.map(|p| (p.w - p.x * ankle.x - p.y * ankle.y - 0.05) / p.z).filter(|z| z.is_finite());
+        let contact_floor = frame
+            .contact
+            .map(|p| (p.w - p.x * ankle.x - p.y * ankle.y - 0.05) / p.z)
+            .filter(|z| z.is_finite());
         let mut candidates = Vec::new();
         self.pick.ray_candidates(ray, &mut candidates);
         let hit = candidates
@@ -257,7 +260,11 @@ impl Scene {
         let object = world.objects.get(idx);
         let contact = object.and_then(|o| o.foot_plane).map(|mut p| {
             let raw = p;
-            p.w += p.truncate().dot(world.region_offset(object.map(|o| o.key.region).unwrap_or_default()).unwrap_or(Vec3::ZERO));
+            p.w += p.truncate().dot(
+                world
+                    .region_offset(object.map(|o| o.key.region).unwrap_or_default())
+                    .unwrap_or(Vec3::ZERO),
+            );
             let z = (p.w - p.x * position.x - p.y * position.y - 0.05) / p.z;
             serde_json::json!({ "raw": [raw.x, raw.y, raw.z, raw.w], "floor_z_render": z })
         });
@@ -270,7 +277,9 @@ impl Scene {
                 let o = world.objects.get(i)?;
                 let g = self.gpu.get(i)?;
                 let candidate = Self::foot_support_candidate(g, o);
-                let hit = self.support_hit(world, i, ray, now).filter(|h| h.t.is_finite() && (0.0..=2.5).contains(&h.t))?;
+                let hit = self
+                    .support_hit(world, i, ray, now)
+                    .filter(|h| h.t.is_finite() && (0.0..=2.5).contains(&h.t))?;
                 let z = ray.0.z - hit.t;
                 Some((
                     z,
@@ -352,7 +361,9 @@ mod tests {
         // The simulator has the avatar standing 0.3 m under the drawn top
         // (a water face its physics model leaves out): the contact wins.
         frame.contact = Some(Vec4::new(0.0, 0.0, 1.0, 50.25));
-        let wading = scene.ground_surface(&world, frame, ankle, now).expect("contact under the water face");
+        let wading = scene
+            .ground_surface(&world, frame, ankle, now)
+            .expect("contact under the water face");
         assert!(
             (wading.position.z - 50.2).abs() < 0.001,
             "a drawn surface far above the contact plane carried the feet: {}",

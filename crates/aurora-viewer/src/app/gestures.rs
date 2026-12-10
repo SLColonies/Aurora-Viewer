@@ -241,11 +241,26 @@ impl App {
         let definition = Gesture::decode(&data).map_err(|e| e.to_string())?;
         let description = self.world.inventory.items.get(&item).map(|it| it.desc.clone()).unwrap_or_default();
         let request = Uuid::new_v4();
-        self.gesture_state.saves.insert(request, Save { item, definition, description, data: data.clone(), metadata: false });
+        self.gesture_state.saves.insert(
+            request,
+            Save {
+                item,
+                definition,
+                description,
+                data: data.clone(),
+                metadata: false,
+            },
+        );
         if activate {
             self.gesture_state.pending_activate.insert(item);
         }
-        self.send(NetCommand::SaveInventoryContent { request, item, asset_type: 21, lua: false, data });
+        self.send(NetCommand::SaveInventoryContent {
+            request,
+            item,
+            asset_type: 21,
+            lua: false,
+            data,
+        });
         Ok(())
     }
 

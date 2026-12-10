@@ -8,18 +8,18 @@ use super::*;
 
 #[path = "mcp_bridge/building.rs"]
 mod building;
+#[path = "mcp_bridge/comms.rs"]
+mod comms;
 #[path = "mcp_bridge/contents.rs"]
 mod contents;
-#[path = "mcp_bridge/inventory.rs"]
-mod inv_tools;
 #[path = "mcp_bridge/estate_access.rs"]
 mod estate_access;
+#[path = "mcp_bridge/inventory.rs"]
+mod inv_tools;
 #[path = "mcp_bridge/land_impact.rs"]
 mod land_impact;
 #[path = "mcp_bridge/offers.rs"]
 mod offers;
-#[path = "mcp_bridge/comms.rs"]
-mod comms;
 #[path = "mcp_bridge/perception.rs"]
 mod perception;
 #[path = "mcp_bridge/social.rs"]
@@ -1918,7 +1918,11 @@ impl App {
                     });
                 }
             }
-            ViewerRequest::CommsReadHistory { channel_filter, limit, since } => {
+            ViewerRequest::CommsReadHistory {
+                channel_filter,
+                limit,
+                since,
+            } => {
                 let resp = self.handle_mcp_comms_read_history(channel_filter, limit, since);
                 let _ = reply_tx.send(resp);
             }
@@ -2460,7 +2464,11 @@ impl App {
             ViewerRequest::ObjectLandImpact { object_local_id } => {
                 self.start_mcp_land_impact(object_local_id, reply_tx);
             }
-            ViewerRequest::EstateAccess { action, agent_id, all_estates } => {
+            ViewerRequest::EstateAccess {
+                action,
+                agent_id,
+                all_estates,
+            } => {
                 let resp = match agent_id.as_deref().map(Uuid::parse_str).transpose() {
                     Ok(id) => self.mcp_estate_access(&action, id, all_estates),
                     Err(e) => Err(McpError::InvalidParams(format!("agent_id: {e}"))),
@@ -2478,17 +2486,25 @@ impl App {
                 let following = self.world.following_avatar == Some(agent_id);
                 let moving = self.autopilot.is_some();
                 let _ = reply_tx.send(if moving {
-                    Ok(ViewerResponse::Json(json!({ "ok": true, "following": following, "agent_id": agent_id.to_string() })))
+                    Ok(ViewerResponse::Json(
+                        json!({ "ok": true, "following": following, "agent_id": agent_id.to_string() }),
+                    ))
                 } else {
                     Err(McpError::InvalidParams(format!(
                         "could not travel to {agent_id}: not in view in this region, or the avatar is seated"
                     )))
                 });
             }
-            ViewerRequest::GestureWrite { item_id, name, spec, activate } => {
+            ViewerRequest::GestureWrite {
+                item_id,
+                name,
+                spec,
+                activate,
+            } => {
                 match item_id {
                     None => {
-                        let parent = crate::world::inventory::actions::system(&self.world.inventory, 21).unwrap_or(self.world.inventory.root);
+                        let parent =
+                            crate::world::inventory::actions::system(&self.world.inventory, 21).unwrap_or(self.world.inventory.root);
                         if parent.is_nil() {
                             let _ = reply_tx.send(Err(McpError::NotInWorld));
                         } else {
@@ -2515,7 +2531,9 @@ impl App {
                                         == crate::world::inventory::actions::COPY | crate::world::inventory::actions::MODIFY
                             });
                         if !editable {
-                            let _ = reply_tx.send(Err(McpError::PermissionDenied("not a gesture you can modify (needs copy and modify, not the Library)".into())));
+                            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                                "not a gesture you can modify (needs copy and modify, not the Library)".into(),
+                            )));
                         } else {
                             let bytes = match gesture_from_spec(&spec).and_then(|data| {
                                 let n = data.len();
@@ -2544,22 +2562,49 @@ impl App {
             }
             ViewerRequest::SetDisplayName { name } => {
                 let me = self.world.agent_id;
-                let old = self.world.social.avatar_names.get(&me).map(|n| n.display_name.clone()).unwrap_or_default();
-                self.send(NetCommand::SetDisplayName { old: old.clone(), new: name.clone() });
+                let old = self
+                    .world
+                    .social
+                    .avatar_names
+                    .get(&me)
+                    .map(|n| n.display_name.clone())
+                    .unwrap_or_default();
+                self.send(NetCommand::SetDisplayName {
+                    old: old.clone(),
+                    new: name.clone(),
+                });
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "sent": true, "from": old, "to": name,
                     "note": "the grid answers on its own: read connection_status.display_name to see it took",
                 }))));
             }
-            ViewerRequest::ProfileUpdate { about, first_life, image_id, first_life_image_id, profile_url } => {
+            ViewerRequest::ProfileUpdate {
+                about,
+                first_life,
+                image_id,
+                first_life_image_id,
+                profile_url,
+            } => {
                 let mut data = std::collections::BTreeMap::new();
-                if let Some(v) = &about { data.insert("sl_about_text".to_string(), aurora_llsd::Llsd::from(v.clone())); }
-                if let Some(v) = &first_life { data.insert("fl_about_text".to_string(), aurora_llsd::Llsd::from(v.clone())); }
-                if let Some(v) = image_id { data.insert("sl_image_id".to_string(), aurora_llsd::Llsd::from(v)); }
-                if let Some(v) = first_life_image_id { data.insert("fl_image_id".to_string(), aurora_llsd::Llsd::from(v)); }
-                if let Some(v) = &profile_url { data.insert("profile_url".to_string(), aurora_llsd::Llsd::from(v.clone())); }
+                if let Some(v) = &about {
+                    data.insert("sl_about_text".to_string(), aurora_llsd::Llsd::from(v.clone()));
+                }
+                if let Some(v) = &first_life {
+                    data.insert("fl_about_text".to_string(), aurora_llsd::Llsd::from(v.clone()));
+                }
+                if let Some(v) = image_id {
+                    data.insert("sl_image_id".to_string(), aurora_llsd::Llsd::from(v));
+                }
+                if let Some(v) = first_life_image_id {
+                    data.insert("fl_image_id".to_string(), aurora_llsd::Llsd::from(v));
+                }
+                if let Some(v) = &profile_url {
+                    data.insert("profile_url".to_string(), aurora_llsd::Llsd::from(v.clone()));
+                }
                 if data.is_empty() {
-                    let _ = reply_tx.send(Err(McpError::InvalidParams("give at least one of about, first_life, image_id, first_life_image_id, profile_url".into())));
+                    let _ = reply_tx.send(Err(McpError::InvalidParams(
+                        "give at least one of about, first_life, image_id, first_life_image_id, profile_url".into(),
+                    )));
                 } else {
                     let fields: Vec<String> = data.keys().cloned().collect();
                     let me = self.world.agent_id;
@@ -8936,17 +8981,35 @@ mod tests {
 fn gesture_from_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
     use aurora_assets::gesture::{Gesture, Step, WAIT_TIME};
     let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let mut g = Gesture { trigger: text(spec, "trigger"), replacement: text(spec, "replacement"), ..Default::default() };
+    let mut g = Gesture {
+        trigger: text(spec, "trigger"),
+        replacement: text(spec, "replacement"),
+        ..Default::default()
+    };
     for st in spec.get("steps").and_then(|s| s.as_array()).into_iter().flatten() {
         let kind = text(st, "type");
         let flags = st.get("flags").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
         let asset = || {
-            st.get("asset").and_then(|a| a.as_str()).and_then(|a| Uuid::parse_str(a).ok()).ok_or_else(|| format!("{kind} step needs an asset UUID"))
+            st.get("asset")
+                .and_then(|a| a.as_str())
+                .and_then(|a| Uuid::parse_str(a).ok())
+                .ok_or_else(|| format!("{kind} step needs an asset UUID"))
         };
         g.steps.push(match kind.as_str() {
-            "animation" => Step::Animation { name: text(st, "name"), asset: asset()?, flags },
-            "sound" => Step::Sound { name: text(st, "name"), asset: asset()?, flags },
-            "chat" => Step::Chat { text: text(st, "text"), flags },
+            "animation" => Step::Animation {
+                name: text(st, "name"),
+                asset: asset()?,
+                flags,
+            },
+            "sound" => Step::Sound {
+                name: text(st, "name"),
+                asset: asset()?,
+                flags,
+            },
+            "chat" => Step::Chat {
+                text: text(st, "text"),
+                flags,
+            },
             "wait" => Step::Wait {
                 seconds: st.get("seconds").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
                 flags: if flags == 0 { WAIT_TIME } else { flags },

@@ -33,7 +33,12 @@ impl App {
         (role, owner)
     }
 
-    pub(super) fn mcp_estate_access(&mut self, action: &str, agent_id: Option<Uuid>, all_estates: bool) -> Result<ViewerResponse, McpError> {
+    pub(super) fn mcp_estate_access(
+        &mut self,
+        action: &str,
+        agent_id: Option<Uuid>,
+        all_estates: bool,
+    ) -> Result<ViewerResponse, McpError> {
         let Some(handle) = self.world.main_region else {
             return Err(McpError::Internal("not in a region".into()));
         };
@@ -47,8 +52,18 @@ impl App {
             Role::Manager => "manager",
             Role::Resident => "resident",
         };
-        let estate_info = self.world.estate.estate.as_ref().map(|e| json!({ "name": e.name, "id": e.id, "owner_id": e.owner.to_string() }));
-        let region = self.world.regions.get(&handle).and_then(|r| r.info.as_ref()).map(|i| i.name.clone());
+        let estate_info = self
+            .world
+            .estate
+            .estate
+            .as_ref()
+            .map(|e| json!({ "name": e.name, "id": e.id, "owner_id": e.owner.to_string() }));
+        let region = self
+            .world
+            .regions
+            .get(&handle)
+            .and_then(|r| r.info.as_ref())
+            .map(|i| i.name.clone());
         let access = self.world.estate.access.clone().flatten();
         match action {
             "list" => {
@@ -79,16 +94,24 @@ impl App {
             "ban" | "unban" => {
                 let id = agent_id.ok_or_else(|| McpError::InvalidParams("agent_id is required".into()))?;
                 if role == Role::Resident {
-                    return Err(McpError::InvalidParams("only the estate's owner or a manager can change its ban list".into()));
+                    return Err(McpError::InvalidParams(
+                        "only the estate's owner or a manager can change its ban list".into(),
+                    ));
                 }
                 let ban = action == "ban";
                 if ban && id == owner {
                     return Err(McpError::InvalidParams("the estate's owner cannot be banned".into()));
                 }
                 if ban && access.as_ref().is_some_and(|a| a.managers.contains(&id)) {
-                    return Err(McpError::InvalidParams("an estate manager cannot be banned; remove them as manager first".into()));
+                    return Err(McpError::InvalidParams(
+                        "an estate manager cannot be banned; remove them as manager first".into(),
+                    ));
                 }
-                let op = if ban { ea::BANNED_AGENT_ADD | ea::ALLOWED_AGENT_REMOVE } else { ea::BANNED_AGENT_REMOVE };
+                let op = if ban {
+                    ea::BANNED_AGENT_ADD | ea::ALLOWED_AGENT_REMOVE
+                } else {
+                    ea::BANNED_AGENT_REMOVE
+                };
                 let scope = match (all_estates, role) {
                     (false, _) => 0,
                     (true, Role::Owner) => ea::APPLY_TO_ALL_ESTATES,

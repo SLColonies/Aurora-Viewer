@@ -379,7 +379,11 @@ impl App {
                     "an RLVa restriction (@sendchat / @sendchannel) keeps this line off channel {channel}"
                 )));
             }
-            [NetCommand::Chat { message: m, channel: c, .. }] => m != &message || *c != channel,
+            [
+                NetCommand::Chat {
+                    message: m, channel: c, ..
+                },
+            ] => m != &message || *c != channel,
             _ => true,
         };
         self.send(NetCommand::Chat {

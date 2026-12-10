@@ -18314,7 +18314,11 @@ impl App {
     fn send_im_typing(&mut self, to: uuid::Uuid, typing: bool) {
         self.send(NetCommand::SendImDialog {
             to,
-            dialog: if typing { crate::world::IM_TYPING_START } else { crate::world::IM_TYPING_STOP },
+            dialog: if typing {
+                crate::world::IM_TYPING_START
+            } else {
+                crate::world::IM_TYPING_STOP
+            },
             id: uuid::Uuid::from_u128(self.world.agent_id.as_u128() ^ to.as_u128()),
             message: "typing".to_owned(),
             bucket: Vec::new(),

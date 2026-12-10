@@ -1310,7 +1310,10 @@ impl World {
             return;
         }
         let look = rot * glam::Vec3::X;
-        log::info!("server autopilot turned the agent to yaw {:.1} deg", look.y.atan2(look.x).to_degrees());
+        log::info!(
+            "server autopilot turned the agent to yaw {:.1} deg",
+            look.y.atan2(look.x).to_degrees()
+        );
         self.agent.set_look_at(look);
     }
 
@@ -4105,7 +4108,14 @@ impl World {
                     }
                     self.on_camera_parent_change(handle, &u);
                     let foot_plane = u.foot_plane;
-                    let before = if is_me { self.objects.index_of_uuid(&avatar_id).and_then(|i| self.objects.get(i)).map(|o| o.rotation) } else { None };
+                    let before = if is_me {
+                        self.objects
+                            .index_of_uuid(&avatar_id)
+                            .and_then(|i| self.objects.get(i))
+                            .map(|o| o.rotation)
+                    } else {
+                        None
+                    };
                     self.objects.upsert_at(handle, u, self.received, Instant::now());
                     if is_me {
                         self.take_server_autopilot_turn(before);
