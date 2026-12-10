@@ -181,6 +181,139 @@ pub fn draft_request(name: &str, stage: &str, why: &str, next: Option<&str>) -> 
     s
 }
 
+// ---------------------------------------------------------------- the radar
+
+/// Somebody on the Desk, as the radar and the arrivals know them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub reference: String,
+    pub name: String,
+    pub stage_label: String,
+    /// The first reason they are on Today; empty for someone the Desk only works.
+    pub why: String,
+    pub next: Option<String>,
+}
+
+impl Found {
+    fn of_item(i: &Item) -> Self {
+        Found {
+            reference: i.reference.clone(),
+            name: i.name.clone(),
+            stage_label: i.stage_label.clone(),
+            why: i.reasons.first().map(|r| r.text.clone()).unwrap_or_default(),
+            next: i.next_action.clone().filter(|n| !n.is_empty()),
+        }
+    }
+
+    fn of_person(p: &Person) -> Self {
+        Found {
+            reference: p.reference.clone(),
+            name: p.name.clone(),
+            stage_label: p.stage_label.clone(),
+            why: String::new(),
+            next: p.next_action.clone().filter(|n| !n.is_empty()),
+        }
+    }
+
+    /// What "Draft hello" asks Auryn.
+    pub fn hello_request(&self, near: Option<f32>) -> String {
+        let mut why = self.why.clone();
+        let place = match near {
+            Some(m) => format!("is {} m from me right now", m.round() as i64),
+            None => "just came online".to_owned(),
+        };
+        why = if why.is_empty() { place } else { format!("{place}; {why}") };
+        draft_request(&self.name, &self.stage_label, &why, self.next.as_deref()).replacen("Draft an IM for", "Draft a hello for", 1)
+    }
+}
+
+impl Feed {
+    /// The person with this avatar key, from Today first (it carries why).
+    pub fn by_key(&self, key: &str) -> Option<Found> {
+        let same = |k: &Option<String>| k.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(key));
+        if let Some(i) = self.today.iter().find(|i| same(&i.avatar_key)) {
+            return Some(Found::of_item(i));
+        }
+        self.people.iter().find(|p| same(&p.avatar_key)).map(Found::of_person)
+    }
+
+    /// Everyone the feed says is in-world now, by ref.
+    fn here(&self) -> std::collections::HashMap<String, Found> {
+        let mut out: std::collections::HashMap<String, Found> = self
+            .people
+            .iter()
+            .filter(|p| p.here)
+            .map(|p| (p.reference.clone(), Found::of_person(p)))
+            .collect();
+        for i in self.today.iter().filter(|i| i.here) {
+            out.insert(i.reference.clone(), Found::of_item(i));
+        }
+        out
+    }
+}
+
+/// A greeting worth a toast: who, and how far (None: came online).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Greet {
+    pub who: Found,
+    pub near: Option<f32>,
+}
+
+/// Decides when a Desk player near Samuel, or newly online, is worth a toast:
+/// once per person in `AGAIN` seconds, whichever way they turned up.
+#[derive(Debug, Default)]
+pub struct Greeter {
+    /// ref -> when they were last put to him (seconds since the epoch).
+    last: std::collections::HashMap<String, f64>,
+    /// Who the previous feed said was in-world; None before the first.
+    here: Option<std::collections::HashSet<String>>,
+}
+
+impl Greeter {
+    /// Twelve hours: a neighbour he passes all evening is one toast.
+    pub const AGAIN: f64 = 12.0 * 3600.0;
+
+    fn due(&mut self, reference: &str, now: f64) -> bool {
+        match self.last.get(reference) {
+            Some(at) if now - at < Self::AGAIN => false,
+            _ => {
+                self.last.insert(reference.to_owned(), now);
+                true
+            }
+        }
+    }
+
+    /// The Desk players among those nearby (key, metres) within `radius`,
+    /// nearest first, who have not been put to him lately.
+    pub fn near(&mut self, feed: &Feed, nearby: &[(String, f32)], radius: f32, now: f64) -> Vec<Greet> {
+        let mut found: Vec<(Found, f32)> = nearby
+            .iter()
+            .filter(|(_, m)| *m <= radius)
+            .filter_map(|(k, m)| feed.by_key(k).map(|f| (f, *m)))
+            .collect();
+        found.sort_by(|a, b| a.1.total_cmp(&b.1));
+        found
+            .into_iter()
+            .filter(|(f, _)| self.due(&f.reference, now))
+            .map(|(who, m)| Greet { who, near: Some(m) })
+            .collect()
+    }
+
+    /// Who came online since the last feed. The first feed only learns who
+    /// is there: no toast for everyone already in.
+    pub fn arrived(&mut self, feed: &Feed, now: f64) -> Vec<Greet> {
+        let here = feed.here();
+        let before = self.here.replace(here.keys().cloned().collect());
+        let Some(before) = before else { return Vec::new() };
+        let mut out: Vec<Found> = here.into_values().filter(|f| !before.contains(&f.reference)).collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.into_iter()
+            .filter(|f| self.due(&f.reference, now))
+            .map(|who| Greet { who, near: None })
+            .collect()
+    }
+}
+
 // ---------------------------------------------------------------- writes
 
 /// A write: the route's `action`, the person's ref, and its own fields.
@@ -501,5 +634,72 @@ mod tests {
         assert_eq!(lines[1]["name"], "Juno Reed");
         assert!(lines[0]["at"].as_str().unwrap().ends_with("+00:00") && lines[0]["at"].as_str().unwrap().len() == 25);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_radar_finds_people_by_key_in_any_case() {
+        let f = Feed::parse(FEED).unwrap();
+        let m = f.by_key("a0000004-BBBB-4ccc-8ddd-000000000004").unwrap();
+        assert_eq!((m.name.as_str(), m.why.as_str()), ("Mira Quill", "Next step 2 days overdue"));
+        let t = f.by_key("a0000009-bbbb-4ccc-8ddd-000000000009").unwrap();
+        assert_eq!(
+            (t.name.as_str(), t.stage_label.as_str(), t.next.as_deref()),
+            ("Tilda Reed", "Active colonist", Some("first craft"))
+        );
+        assert!(f.by_key("ffffffff-bbbb-4ccc-8ddd-000000000009").is_none());
+    }
+
+    #[test]
+    fn a_neighbour_is_one_toast_in_twelve_hours_and_only_inside_the_radius() {
+        let f = Feed::parse(FEED).unwrap();
+        let mut g = Greeter::default();
+        let near = vec![
+            ("a0000009-bbbb-4ccc-8ddd-000000000009".to_owned(), 12.0),
+            ("a0000004-bbbb-4ccc-8ddd-000000000004".to_owned(), 4.0),
+            ("ffffffff-bbbb-4ccc-8ddd-000000000001".to_owned(), 2.0),
+        ];
+        let first = g.near(&f, &near, 25.0, 1000.0);
+        let names: Vec<_> = first.iter().map(|x| x.who.name.as_str()).collect();
+        assert_eq!(names, ["Mira Quill", "Tilda Reed"]);
+        assert!(g.near(&f, &near, 25.0, 1000.0 + Greeter::AGAIN - 1.0).is_empty());
+        assert_eq!(g.near(&f, &near, 25.0, 1000.0 + Greeter::AGAIN).len(), 2);
+        let mut g = Greeter::default();
+        assert_eq!(g.near(&f, &near, 10.0, 0.0).len(), 1);
+    }
+
+    #[test]
+    fn coming_online_toasts_after_the_first_feed_and_not_after_the_radar() {
+        let mut f = Feed::parse(FEED).unwrap();
+        let mut g = Greeter::default();
+        assert!(g.arrived(&f, 0.0).is_empty(), "the first feed only learns");
+        f.people[0].here = true;
+        f.today[1].here = true;
+        let came: Vec<_> = g.arrived(&f, 60.0).into_iter().map(|x| x.who.name).collect();
+        assert_eq!(came, ["Juno Reed", "Tilda Reed"]);
+        assert!(g.arrived(&f, 120.0).is_empty(), "still here is not news");
+        // Met on the radar, then online on the next feed: one toast.
+        let mut g = Greeter::default();
+        let mut f = Feed::parse(FEED).unwrap();
+        g.arrived(&f, 0.0);
+        g.near(&f, &[("a0000009-bbbb-4ccc-8ddd-000000000009".to_owned(), 3.0)], 25.0, 10.0);
+        f.people[0].here = true;
+        assert!(g.arrived(&f, 70.0).is_empty());
+    }
+
+    #[test]
+    fn a_hello_says_where_and_never_keys() {
+        let f = Feed::parse(FEED).unwrap();
+        let m = f.by_key("a0000004-bbbb-4ccc-8ddd-000000000004").unwrap();
+        let s = m.hello_request(Some(6.4));
+        assert_eq!(
+            s,
+            "Draft a hello for Mira Quill (Interested prospect; is 6 m from me right now; Next step 2 days overdue; next: Show the farms). I'll send it myself."
+        );
+        assert!(!s.contains("bbbb"));
+        let t = f.by_key("a0000009-bbbb-4ccc-8ddd-000000000009").unwrap();
+        assert!(
+            t.hello_request(None)
+                .contains("(Active colonist; just came online; next: first craft)")
+        );
     }
 }

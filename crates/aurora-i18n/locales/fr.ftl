@@ -17661,6 +17661,13 @@ ops-player-done = Étape suivante faite
 ops-snooze-1 = Pause 1 jour
 ops-snooze-3 = Pause 3 jours
 ops-snooze-7 = Pause une semaine
+ops-toast-near = Joueur du Desk · à { $metres } m
+ops-toast-online = Joueur du Desk · vient de se connecter
+ops-greet-hello = Préparer un bonjour
+ops-greet-hello-tip = Auryn prépare un bonjour dans le chat agent ; vous l'envoyez vous-même
+ops-greet-later = Plus tard
+ops-desk-tag = Desk
+ops-set-desk-toasts = Joueurs du Desk proches
     { $question }
     Répondez ici, je transmets et je vous rapporte sa réponse.
 agent-control-talk-to-it = Lui parler

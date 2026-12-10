@@ -88,12 +88,44 @@ struct DeskState {
     status: Option<(String, bool, f64)>,
     /// Refs with a write on its way: their buttons wait.
     pending: HashSet<String>,
+    /// Who is worth a toast, and when it last said so.
+    greeter: desk::Greeter,
+    /// This frame's tags over Desk players' heads.
+    tags: Vec<Tag>,
+    /// When the radar last looked for someone to greet (ctx time).
+    radar_at: f64,
+    /// `AURORA_DEMO_OPS=greet`: a tag mid-screen for its stage (the demo
+    /// world has nobody in it).
+    demo_tag: Option<String>,
+}
+
+/// A small DESK tag over a Desk player's head: their stage, and how far.
+struct Tag {
+    at: Pos2,
+    stage: String,
+    metres: f32,
+}
+
+/// A greeting toast stays this long: it asks something, unlike the others.
+const GREET_SECONDS: f64 = 20.0;
+
+/// Seconds since the epoch, for the twelve hours between two greetings.
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 enum ToastKind {
     Need(Need),
     Needs,
-    Sent { manifest: String },
+    Sent {
+        manifest: String,
+    },
+    /// A Desk player near him or just online: "Draft hello" asks Auryn.
+    Greet {
+        request: String,
+    },
 }
 
 struct Toast {
@@ -307,6 +339,13 @@ impl OpsState {
         for m in msgs {
             match m {
                 desk::Msg::Feed(Ok(feed), time) => {
+                    // Always, so the baseline stays true with the toasts off.
+                    let came = self.desk.greeter.arrived(&feed, unix_now());
+                    if cfg.desk_toasts {
+                        for g in came {
+                            self.toast_greet(g);
+                        }
+                    }
                     self.desk.error = None;
                     self.desk.time = Some(time);
                     self.desk.feed = Some(feed);
@@ -322,6 +361,72 @@ impl OpsState {
                 }
             }
             ctx.request_repaint();
+        }
+    }
+
+    /// A Desk player near him or just online, put to him once.
+    fn toast_greet(&mut self, g: desk::Greet) {
+        let head = match g.near {
+            Some(m) => aurora_i18n::tr!("ops-toast-near", metres = (m.round() as i64).to_string()).to_owned(),
+            None => aurora_i18n::tr!("ops-toast-online").to_owned(),
+        };
+        let mut sub = g.who.stage_label.clone();
+        let why = if g.who.why.is_empty() {
+            g.who.next.as_deref().map(|n| format!("next: {n}"))
+        } else {
+            Some(g.who.why.clone())
+        };
+        if let Some(w) = why {
+            sub = if sub.is_empty() { w } else { format!("{sub} · {w}") };
+        }
+        self.toasts.push_back(Toast {
+            kind: ToastKind::Greet {
+                request: g.who.hello_request(g.near),
+            },
+            head,
+            line: g.who.name.clone(),
+            sub: board::shorten(&sub, 80),
+        });
+    }
+
+    /// Whether the app should look for avatars nearby this frame.
+    pub fn wants_radar(&self, cfg: &AurynOpsSettings) -> bool {
+        cfg.enabled && cfg.desk_enabled && self.desk.feed.is_some()
+    }
+
+    /// The avatars near Samuel this frame: (key, where on screen, metres).
+    /// Desk players inside the radius get a tag; once a second, those not
+    /// greeted lately get a toast and a "met" line in the journal. The keys
+    /// go no further than this.
+    pub fn desk_radar(&mut self, cfg: &AurynOpsSettings, nearby: &[(String, Option<Pos2>, f32)], now: f64) {
+        self.desk.tags.clear();
+        let Some(feed) = &self.desk.feed else { return };
+        let radius = cfg.desk_radar_m.max(1.0);
+        for (key, at, metres) in nearby {
+            if *metres > radius {
+                continue;
+            }
+            if let (Some(at), Some(f)) = (at, feed.by_key(key)) {
+                self.desk.tags.push(Tag {
+                    at: *at,
+                    stage: f.stage_label,
+                    metres: *metres,
+                });
+            }
+        }
+        if now - self.desk.radar_at < 1.0 {
+            return;
+        }
+        self.desk.radar_at = now;
+        let list: Vec<(String, f32)> = nearby.iter().map(|(k, _, m)| (k.clone(), *m)).collect();
+        let greets = self.desk.greeter.near(feed, &list, radius, unix_now());
+        let journal = expand_home(&cfg.brain_dir).join("desk").join("journal.jsonl");
+        for g in greets {
+            let m = g.near.unwrap_or_default().round() as i64;
+            desk::write_journal(&journal, "met", &g.who.name, Some(&format!("{m} m away")));
+            if cfg.desk_toasts {
+                self.toast_greet(g);
+            }
         }
     }
 
@@ -436,6 +541,15 @@ impl OpsState {
             "players" => {
                 self.open_board(now);
                 self.tab = Tab::Players;
+            }
+            // A greeting toast for the first on Today with an avatar, 8 m
+            // away, and the tag they would wear.
+            "greet" => {
+                let Some(feed) = self.desk.feed.clone() else { return false };
+                if let Some(f) = feed.today.iter().find_map(|i| i.avatar_key.as_deref().and_then(|k| feed.by_key(k))) {
+                    self.desk.demo_tag = Some(f.stage_label.clone());
+                    self.toast_greet(desk::Greet { who: f, near: Some(8.0) });
+                }
             }
             other => log::warn!("AURORA_DEMO_OPS: unknown state {other}"),
         }
@@ -667,7 +781,14 @@ pub fn show(ctx: &egui::Context, st: &mut OpsState, cfg: &mut AurynOpsSettings, 
     let badge = badge_rect(ctx, cfg.corner);
 
     // The next toast, unless the board is open (it shows the same).
-    if st.toast.as_ref().is_some_and(|(_, at)| now - at > TOAST_SECONDS) {
+    if st.toast.as_ref().is_some_and(|(t, at)| {
+        let life = if matches!(t.kind, ToastKind::Greet { .. }) {
+            GREET_SECONDS
+        } else {
+            TOAST_SECONDS
+        };
+        now - at > life
+    }) {
         st.toast = None;
     }
     if st.toast.is_none()
@@ -681,6 +802,7 @@ pub fn show(ctx: &egui::Context, st: &mut OpsState, cfg: &mut AurynOpsSettings, 
         st.toasts.clear();
     }
 
+    draw_tags(ctx, st, opacity);
     if st.board_open {
         draw_board(ctx, st, cfg, badge, opacity, now, &mut out);
         draw_ticker(ctx, st, opacity, now);
@@ -813,6 +935,9 @@ fn draw_toast(
         pos2(badge.right() + 12.0 - slide, badge.top() + 14.0)
     };
     let (head, line, sub) = (toast.head.clone(), toast.line.clone(), toast.sub.clone());
+    let greet = matches!(toast.kind, ToastKind::Greet { .. });
+    let mut hello = false;
+    let mut later = false;
     let (clicked, _) = panel(ctx, "toast", pos, TOAST_W, opacity * ease, |ui| {
         egui::Frame::NONE
             .inner_margin(egui::Margin {
@@ -828,11 +953,40 @@ fn draw_toast(
                 text(ui, &line, 14.0, TEXT);
                 ui.add_space(4.0);
                 text(ui, &sub, 12.0, DIM);
+                if greet {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        hello = chip(ui, aurora_i18n::tr!("ops-greet-hello"), PINK, true)
+                            .on_hover_text(aurora_i18n::tr!("ops-greet-hello-tip"))
+                            .clicked();
+                        later = chip(ui, aurora_i18n::tr!("ops-greet-later"), DIM, false).clicked();
+                    });
+                }
             });
-        ui.interact(ui.min_rect(), egui::Id::unique(("auryn-ops", "toast-click")), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
+        // A greeting has its own buttons: a stray click must not draft.
+        !greet
+            && ui
+                .interact(ui.min_rect(), egui::Id::unique(("auryn-ops", "toast-click")), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
     });
+    if later {
+        st.toast = None;
+        return;
+    }
+    if hello
+        && let Some((
+            Toast {
+                kind: ToastKind::Greet { request },
+                ..
+            },
+            _,
+        )) = st.toast.take()
+    {
+        out.push(OpsAction::DraftIm { request });
+        return;
+    }
     if clicked && let Some((toast, _)) = st.toast.take() {
         match toast.kind {
             ToastKind::Need(n) => out.push(OpsAction::AskAbout {
@@ -841,7 +995,37 @@ fn draw_toast(
             }),
             ToastKind::Needs => st.open_board(now),
             ToastKind::Sent { manifest } => st.open_viewer_at(Some(&manifest), dir),
+            ToastKind::Greet { .. } => {}
         }
+    }
+}
+
+/// DESK · <stage> · N m, over each Desk player near him: under the windows,
+/// above the world, and only the stage, never who they are on the Desk.
+fn draw_tags(ctx: &egui::Context, st: &OpsState, opacity: f32) {
+    let demo = st.desk.demo_tag.as_ref().map(|stage| Tag {
+        at: ctx.content_rect().center(),
+        stage: stage.clone(),
+        metres: 8.0,
+    });
+    if st.desk.tags.is_empty() && demo.is_none() {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("auryn-ops-tags")));
+    for tag in st.desk.tags.iter().chain(demo.as_ref()) {
+        let label = format!(
+            "{} · {} · {} m",
+            aurora_i18n::tr!("ops-desk-tag"),
+            tag.stage.to_uppercase(),
+            tag.metres.round() as i64
+        );
+        let g = painter.layout_job(hdr_job(&label, alpha(CYAN, opacity), ctx, 10.0));
+        let size = g.size() + vec2(14.0, 8.0);
+        // Above the name tag: its anchor is the head, the name sits on it.
+        let rect = Rect::from_center_size(tag.at - vec2(0.0, 30.0), size);
+        painter.rect_filled(rect, 3.0, alpha(look::NAVY_PLATE, 0.85 * opacity));
+        painter.rect_stroke(rect, 3.0, Stroke::new(1.0, alpha(CYAN, 0.8 * opacity)), egui::StrokeKind::Inside);
+        painter.galley(rect.center() - g.size() / 2.0, g, CYAN);
     }
 }
 
@@ -1501,6 +1685,16 @@ fn settings_rows(ui: &mut egui::Ui, cfg: &mut AurynOpsSettings) {
         };
         if chip(ui, label, CYAN, cfg.eyepiece_voice).clicked() {
             cfg.eyepiece_voice = !cfg.eyepiece_voice;
+        }
+    });
+    row(ui, aurora_i18n::tr!("ops-set-desk-toasts"), &mut |ui| {
+        let label = if cfg.desk_toasts {
+            aurora_i18n::tr!("ops-on")
+        } else {
+            aurora_i18n::tr!("ops-off")
+        };
+        if chip(ui, label, CYAN, cfg.desk_toasts).clicked() {
+            cfg.desk_toasts = !cfg.desk_toasts;
         }
     });
     row(ui, aurora_i18n::tr!("ops-set-hotkey"), &mut |ui| {
