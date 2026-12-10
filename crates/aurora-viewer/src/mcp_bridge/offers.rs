@@ -179,13 +179,14 @@ impl App {
         if self.world.inventory.folders.get(&item.parent).is_some_and(|f| f.library) {
             return Err(McpError::PermissionDenied(format!("'{}' is in the Library", item.name)));
         }
-        if (item.owner_mask & perm::TRANSFER) == 0 {
+        let mask = crate::world::inventory::actions::agent_mask(&item, self.world.agent_id);
+        if (mask & perm::TRANSFER) == 0 {
             return Err(McpError::PermissionDenied(format!("'{}' is no-transfer", item.name)));
         }
-        let no_copy = (item.owner_mask & perm::COPY) == 0;
+        let no_copy = (mask & perm::COPY) == 0;
         self.apply_inventory_action(crate::ui::inventory::InvAction::Share {
             items: vec![item_id],
-            resident: to,
+            residents: vec![to],
         });
         let still_here = self.world.inventory.items.contains_key(&item_id);
         Ok(ViewerResponse::Json(json!({

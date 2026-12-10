@@ -11,9 +11,8 @@ name = "aurora-mcp-stdio"
 path = "src/bin/stdio_proxy.rs"
 
 [dependencies]
-aurora-llsd = { version = "0.1.0", path = "../aurora-llsd" }
+aurora-version = { version = "0.1.0", path = "../aurora-version" }
 base64 = "0.23.1"
-glam = "0.34.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tga", "gif", "webp"] }
 log = "0.4.34"
 parking_lot = "0.13.0"

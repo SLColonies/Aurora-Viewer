@@ -1,3 +1,15 @@
+// Original copyright notices of the code this file ports or follows, from the
+// Second Life viewer and Firestorm sources (indra/):
+//   newview/llpaneleditwearable.cpp, newview/llpaneleditwearable.h,
+//   newview/lltexturectrl.cpp, newview/lltexturectrl.h
+//     Copyright (C) 2010, Linden Research, Inc.
+//     originally LGPL 2.1 only
+// Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
+// Project, Inc. Translated to Rust and modified by the Aurora Viewer
+// contributors from October 2026 on (dates in the Git history). LGPL 2.1 code
+// is distributed here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! LLPanelEditWearable: native texture, tint and visual-parameter controls
 //! shared by skin, hair, eyes and the system clothing layers.
 use super::widgets::{self, ActionKind};
@@ -835,5 +847,20 @@ mod tests {
                 assert!(frame(&ctx, &mut world, &mut state, click(false)).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn picker_finish_with_blank_texture_on_tattoo_layer_succeeds_without_error() {
+        let (world, mut state, _) = crate::wearable_editor::tests::fixture(14);
+        let slot = editor::slots(14)[0];
+        state.open_picker(&world, slot);
+        assert!(state.picker.open);
+        let changed = state.finish_picker(&world, Some(aurora_prim::te::BLANK_TEXTURE));
+        assert!(changed);
+        assert!(state.message.is_empty());
+        assert_eq!(
+            state.draft.as_ref().unwrap().edited.textures.get(&slot),
+            Some(&aurora_prim::te::BLANK_TEXTURE)
+        );
     }
 }

@@ -19,8 +19,16 @@ pub(super) struct PendingTrash {
     reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
+pub(super) struct PendingInvRename {
+    id: Uuid,
+    name: String,
+    started: Instant,
+    deadline: Duration,
+    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+}
+
 impl App {
-    /// "/My Inventory/SLC Builder/Builds/Sausage Table" (the first segment may
+    /// "/My Inventory/Objects/My Build" (the first segment may
     /// be the root's own name, or left out) to that folder: exact names, the
     /// agent's inventory only, an error naming the segment that does not
     /// resolve or is ambiguous. Never a silent fallback to the root.
@@ -37,10 +45,17 @@ impl App {
         for seg in segments {
             let children: Vec<Uuid> = inv
                 .folders
-                .values()
-                .filter(|f| !f.library && f.info.parent == here && f.info.name == seg)
-                .map(|f| f.info.id)
-                .collect();
+                .get(&here)
+                .map(|parent| {
+                    parent
+                        .children
+                        .iter()
+                        .filter_map(|id| inv.folders.get(id))
+                        .filter(|f| !f.library && f.info.parent == here && f.info.name == seg)
+                        .map(|f| f.info.id)
+                        .collect()
+                })
+                .unwrap_or_default();
             walked.push('/');
             walked.push_str(seg);
             match children[..] {
@@ -120,7 +135,7 @@ impl App {
                 return;
             }
         };
-        self.edit_inventory(change, false);
+        self.edit_inventory(change, false, Uuid::nil());
         self.mcp_bridge.pending_trash.push_back(PendingTrash {
             items,
             trash,
@@ -154,6 +169,102 @@ impl App {
                 self.mcp_bridge.pending_trash.push_back(p);
             }
         }
+    }
+
+    pub(super) fn start_mcp_inventory_rename(
+        &mut self,
+        id: Uuid,
+        name: String,
+        description: Option<String>,
+        timeout_ms: u64,
+        reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    ) {
+        let inv = &self.world.inventory;
+        if !rules::renameable(inv, id) {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "item/folder cannot be renamed (system, library, or missing modify permission)".into(),
+            )));
+            return;
+        }
+        let clean = match rules::clean_name(&name) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = reply_tx.send(Err(McpError::InvalidParams(e)));
+                return;
+            }
+        };
+        let mut map = aurora_llsd::Map::new();
+        map.insert("name".into(), aurora_llsd::Llsd::String(clean.clone()));
+        if let Some(desc) = description
+            && inv.items.contains_key(&id)
+        {
+            map.insert("desc".into(), aurora_llsd::Llsd::String(desc));
+        }
+        let change = match rules::patch(inv, id, aurora_llsd::Llsd::Map(map)) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = reply_tx.send(Err(McpError::InvalidParams(e)));
+                return;
+            }
+        };
+        self.edit_inventory(change, false, Uuid::nil());
+        self.mcp_bridge.pending_inv_renames.push_back(PendingInvRename {
+            id,
+            name: clean,
+            started: Instant::now(),
+            deadline: Duration::from_millis(timeout_ms.clamp(500, 20_000)),
+            reply_tx,
+        });
+    }
+
+    pub(super) fn poll_mcp_inventory_rename(&mut self) {
+        let now = Instant::now();
+        for p in std::mem::take(&mut self.mcp_bridge.pending_inv_renames) {
+            if rules::name(&self.world.inventory, p.id) == p.name {
+                let _ = p.reply_tx.send(Ok(ViewerResponse::Json(json!({
+                    "ok": true,
+                    "verified": true,
+                    "id": p.id.to_string(),
+                    "name": p.name,
+                }))));
+            } else if now.duration_since(p.started) >= p.deadline {
+                let _ = p.reply_tx.send(Err(McpError::Timeout(p.deadline.as_millis() as u64)));
+            } else {
+                self.mcp_bridge.pending_inv_renames.push_back(p);
+            }
+        }
+    }
+
+    pub(super) fn handle_mcp_inventory_copy(
+        &mut self,
+        ids: Vec<Uuid>,
+        target_folder_id: Option<Uuid>,
+        target_folder_path: Option<String>,
+        as_links: bool,
+    ) -> Result<ViewerResponse, McpError> {
+        let target = match (target_folder_id, target_folder_path.as_deref()) {
+            (Some(fid), _) => {
+                if !self.world.inventory.folders.contains_key(&fid) {
+                    return Err(McpError::InvalidParams(format!("no folder {fid} in inventory")));
+                }
+                fid
+            }
+            (None, Some(path)) => self.resolve_inventory_path(path)?,
+            (None, None) => {
+                return Err(McpError::InvalidParams("provide target_folder_id or target_folder_path".into()));
+            }
+        };
+        let worn = self.world.outfit_attachment_items();
+        let change = rules::paste(&self.world.inventory, &ids, target, false, as_links, &HashSet::new(), &worn)
+            .map_err(McpError::PermissionDenied)?;
+        self.edit_inventory(change, false, Uuid::nil());
+        Ok(ViewerResponse::Json(json!({
+            "ok": true,
+            "copied_count": ids.len(),
+            "target_folder_id": target.to_string(),
+            "target_path": self.inventory_folder_path(target),
+            "as_links": as_links,
+        })))
     }
 }
 
@@ -222,7 +333,7 @@ impl App {
             )));
             return;
         }
-        self.edit_inventory(change, false);
+        self.edit_inventory(change, false, Uuid::nil());
         let Some(request) = self.inventory_ui.pending else {
             let message = std::mem::take(&mut self.inventory_ui.message);
             let _ = pending.reply_tx.send(Err(McpError::Internal(if message.is_empty() {

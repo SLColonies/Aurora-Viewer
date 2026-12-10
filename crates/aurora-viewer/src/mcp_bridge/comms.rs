@@ -181,7 +181,8 @@ impl App {
         }
         if self.world.groups.is_member(&session) {
             // one of our groups: open its chat as the groups list does
-            self.world.start_group_chat(session);
+            // (an agent's call: the chat field does not take the keyboard)
+            self.world.start_group_chat(session, false);
         } else {
             self.world.rejoin_session(session, name.as_deref().unwrap_or(""));
         }
@@ -269,6 +270,7 @@ impl App {
                         "closed": info.is_some_and(|i| i.closed),
                         "text_muted": info.is_some_and(|i| i.text_muted),
                         "unread": s.unread,
+                        "typing": self.world.social.is_typing(&s.other),
                         "lines": s.lines.len(),
                         "last_time": last.map(|l| unix(l.time)),
                         "last_from": last.map(|l| l.from.clone()),
@@ -278,7 +280,27 @@ impl App {
             })
             .collect();
         sessions.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let sessions: Vec<Value> = sessions.into_iter().map(|(_, v)| v).collect();
+        let mut sessions: Vec<Value> = sessions.into_iter().map(|(_, v)| v).collect();
+        // group chats and conferences joined but with no line yet have no IM entry
+        for (sid, g) in &self.world.groups.sessions {
+            if !self.world.social.ims.iter().any(|s| s.other == *sid) {
+                sessions.push(json!({
+                    "session_id": sid.to_string(),
+                    "kind": self.session_kind(sid),
+                    "name": self.world.session_title(sid),
+                    "participants": g.participants.iter().map(|p| json!({
+                        "id": p.to_string(),
+                        "name": self.world.social.name_of(p),
+                    })).collect::<Vec<_>>(),
+                    "active": g.active && !g.closed,
+                    "closed": g.closed,
+                    "text_muted": g.text_muted,
+                    "unread": 0,
+                    "typing": false,
+                    "lines": 0,
+                }));
+            }
+        }
         json!({ "count": sessions.len(), "sessions": sessions })
     }
 
@@ -333,19 +355,32 @@ impl App {
                 )));
             }
             // a 1:1 conversation's session is keyed by the resident
-            return Ok(self.mcp_send_im(session, message));
+            return self.mcp_send_im(session, message);
         }
         if let Some(target) = target_uuid {
             if self.world.is_group_session(&target) {
                 // a group or conference id given as target_uuid: post into it rather than IM a non-avatar
                 return self.handle_mcp_comms_send(message, channel, chat_type, None, Some(target));
             }
-            return Ok(self.mcp_send_im(target, message));
+            return self.mcp_send_im(target, message);
         }
         let ct = match chat_type {
             ChatKind::Whisper => aurora_net::ChatType::Whisper,
             ChatKind::Normal => aurora_net::ChatType::Normal,
             ChatKind::Shout => aurora_net::ChatType::Shout,
+        };
+        // the same RLVa filter the chat bar's line goes through
+        // (@sendchat, @sendchannel, @redirchat), asked first so a
+        // refused line is reported instead of claimed as said
+        let outgoing = self.world.rlva.outgoing_chat(&message, channel, ct);
+        let altered = match outgoing.as_slice() {
+            [] => {
+                return Err(McpError::PermissionDenied(format!(
+                    "an RLVa restriction (@sendchat / @sendchannel) keeps this line off channel {channel}"
+                )));
+            }
+            [NetCommand::Chat { message: m, channel: c, .. }] => m != &message || *c != channel,
+            _ => true,
         };
         self.send(NetCommand::Chat {
             message: message.clone(),
@@ -354,6 +389,7 @@ impl App {
         });
         Ok(ViewerResponse::Json(json!({
             "sent": true,
+            "rlva_altered": altered,
             "mode": "chat",
             "channel": channel,
             "chat_type": format!("{ct:?}"),
@@ -361,19 +397,20 @@ impl App {
         })))
     }
 
-    fn mcp_send_im(&mut self, to: Uuid, message: String) -> ViewerResponse {
-        self.world.own_im(to, &message);
-        self.send(NetCommand::SendIm {
+    fn mcp_send_im(&mut self, to: Uuid, message: String) -> Result<ViewerResponse, McpError> {
+        // sent first, through the RLVa boundary (@sendim): a refused IM is reported, not echoed as ours
+        self.mcp_send(NetCommand::SendIm {
             to,
             message: message.clone(),
-        });
-        ViewerResponse::Json(json!({
+        })?;
+        self.world.own_im(to, &message);
+        Ok(ViewerResponse::Json(json!({
             "sent": true,
             "mode": "im",
             "target_uuid": to.to_string(),
             "session_id": to.to_string(),
             "message": message,
-        }))
+        })))
     }
 }
 
@@ -393,6 +430,10 @@ mod tests {
             kind,
             source: Uuid::nil(),
             origin: Origin::Live,
+            blocked: false,
+            beyond_range: false,
+            speaker: Default::default(),
+            private_history: false,
         }
     }
 

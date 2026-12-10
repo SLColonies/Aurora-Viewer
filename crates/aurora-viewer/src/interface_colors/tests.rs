@@ -33,8 +33,96 @@ fn colors(p: &Palette) -> Vec<(&'static str, Color32)> {
         ("warn", p.warn),
         ("danger_dim", p.danger_dim),
         ("indigo_light", p.indigo_light),
+        ("axis_z", p.axis_z),
+        ("marks.violet", p.marks.violet),
+        ("marks.violet_light", p.marks.violet_light),
+        ("marks.violet_pale", p.marks.violet_pale),
+        ("marks.indigo_light", p.marks.indigo_light),
+        ("marks.navy", p.marks.navy),
         ("on_accent", p.on_accent),
     ]
+}
+
+/// #6124: the colours that carry a meaning (a rating, a legend, a beacon, a
+/// role) kept the accent and the background: a red accent drew General in
+/// Adult's red, an amber one the officers in the owners' amber.
+#[test]
+fn the_accent_and_background_leave_the_marks() {
+    let skin = skin();
+    for (accent, surface) in [
+        (Some("#FF0606"), Some("#060101")),
+        (Some("#FCD34D"), None),
+        (Some("#14B8A6"), None),
+        (None, Some("#F4F4F5")),
+    ] {
+        let (p, _) = derive(
+            skin,
+            &InterfaceColors {
+                accent: accent.and_then(rgba),
+                surface: surface.and_then(rgba),
+                ..Default::default()
+            },
+        );
+        let case = format!("{accent:?} on {surface:?}");
+        assert_eq!(p.marks.violet, skin.marks.violet, "{case}");
+        assert_eq!(p.marks.violet_light, skin.marks.violet_light, "{case}");
+        assert_eq!(p.marks.indigo_light, skin.marks.indigo_light, "{case}");
+        assert_eq!(p.marks.navy, skin.marks.navy, "{case}");
+        // the pale one colours text: it only moves in lightness to read
+        assert!(contrast(p.marks.violet_pale, p.panel) >= TEXT - 0.05, "{case}");
+        let general = crate::ui::widgets::maturity_style(&p, aurora_i18n::text("common-general"));
+        let moderate = crate::ui::widgets::maturity_style(&p, aurora_i18n::text("common-moderate"));
+        let adult = crate::ui::widgets::maturity_style(&p, aurora_i18n::text("common-adult"));
+        let fill = |s: Option<(&str, Color32, Color32)>| s.map(|(_, bg, _)| bg);
+        assert_eq!(fill(general), Some(skin.violet), "{case}: General keeps the skin's violet");
+        assert_ne!(fill(general), fill(adult), "{case}: General is not Adult");
+        assert_eq!(moderate.map(|(_, _, ink)| ink), Some(skin.navy), "{case}: Moderate's letter");
+        let particles = crate::ui::beacons::color(&p, crate::world::beacons::Kind::Particle);
+        assert_eq!(particles, skin.indigo_light, "{case}: particle beacons");
+        assert_ne!(
+            particles,
+            crate::ui::beacons::color(&p, crate::world::beacons::Kind::Script),
+            "{case}"
+        );
+    }
+}
+
+/// #3657: Z took `indigo_light`, which follows the accent: a red accent drew
+/// Z in the red of X.
+#[test]
+fn the_accent_leaves_the_z_axis_blue() {
+    let skin = skin();
+    for accent in ["#EF4444", "#22C55E", "#14B8A6"] {
+        let (p, _) = derive(
+            skin,
+            &InterfaceColors {
+                accent: rgba(accent),
+                ..Default::default()
+            },
+        );
+        assert_ne!(p.indigo_light, skin.indigo_light, "{accent}: the accent family still moves");
+        let z = crate::build::draw::axis_color(&p, 2);
+        assert_eq!(z, skin.indigo_light, "{accent}");
+        assert_ne!(z, crate::build::draw::axis_color(&p, 0), "{accent}: Z is not X");
+        assert_ne!(z, crate::build::draw::axis_color(&p, 1), "{accent}: Z is not Y");
+    }
+}
+
+/// The X / Y / Z fields write their letter in the axis colour: on a light
+/// surface Z gets the readability X and Y get.
+#[test]
+fn the_z_axis_reads_on_a_light_surface() {
+    let (p, _) = derive(
+        skin(),
+        &InterfaceColors {
+            surface: rgba("#F4F4F5"),
+            ..Default::default()
+        },
+    );
+    for axis in 0..3 {
+        let c = crate::build::draw::axis_color(&p, axis);
+        assert!(contrast(c, p.panel) >= TEXT - 0.05, "axis {axis}: {}", contrast(c, p.panel));
+    }
 }
 
 fn assert_same(a: &Palette, b: &Palette) {

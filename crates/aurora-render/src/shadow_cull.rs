@@ -1,3 +1,17 @@
+// Original copyright notices of the code this file ports or follows, from the
+// Second Life viewer and Firestorm sources (indra/):
+//   newview/pipeline.cpp
+//     Copyright (C) 2010, Linden Research, Inc.
+//     originally LGPL 2.1 only
+//   [Second Life viewer] newview/pipeline.cpp, newview/lldrawpool.cpp
+//     Copyright (C) 2010, Linden Research, Inc.
+//     originally LGPL 2.1 only
+// Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
+// Project, Inc. Translated to Rust and modified by the Aurora Viewer
+// contributors from October 2026 on (dates in the Git history). LGPL 2.1 code
+// is distributed here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! What can cast a shadow into each cascade.
 //!
 //! A cascade covers a square around its split of the view, wider than the
@@ -34,13 +48,25 @@ pub mod path {
     /// cascade (`merged_from_finer`), which takes its depth from that finer
     /// map instead (shadow_merge.rs): most casters are drawn in one cascade.
     pub const MERGE: u32 = 8;
+    /// A one-sided face casts from its side turned to the light only: the
+    /// sun's, the moon's and the projectors' maps cull the faces they see
+    /// from behind, as LLPipeline::renderShadow does (GL_CULL_FACE, Second
+    /// Life viewer, indra/newview/pipeline.cpp, originally LGPL 2.1) and as
+    /// the traced shadows do (rt_shadows.rs `facing`). A dome or a backdrop
+    /// whose faces look inwards lets the sun in (#3895); a double-sided
+    /// material still casts from both its sides (LLRenderPass::pushGLTFBatch,
+    /// indra/newview/lldrawpool.cpp). Without it every face casts from both
+    /// sides, as before.
+    pub const SIDES: u32 = 16;
     pub const LEGACY: u32 = 0;
-    pub const NEW: u32 = TIGHT | DEPTH_ONLY | PIXEL_SPLITS | MERGE;
+    pub const NEW: u32 = TIGHT | DEPTH_ONLY | PIXEL_SPLITS | MERGE | SIDES;
     /// The new path with the cascades chosen as before: the image of
     /// `LEGACY` to the pixel.
     pub const VERTEX_SPLITS: u32 = TIGHT | DEPTH_ONLY;
     /// The path before `MERGE`: each cascade draws all its casters.
-    pub const SEPARATE: u32 = TIGHT | DEPTH_ONLY | PIXEL_SPLITS;
+    pub const SEPARATE: u32 = TIGHT | DEPTH_ONLY | PIXEL_SPLITS | SIDES;
+    /// The path before `SIDES`: every face casts from both its sides.
+    pub const BOTH_SIDES: u32 = TIGHT | DEPTH_ONLY | PIXEL_SPLITS | MERGE;
 }
 
 /// Paths the session goes through, one per profile period.
@@ -51,7 +77,9 @@ pub mod path {
 /// in turn, a second each, to compare them in the same session and under
 /// the same outside load; `merge` likewise `separate` one second in three
 /// (not two: work that comes back every other second would always fall on
-/// the same path).
+/// the same path); `sides` every face casting from both its sides, as
+/// before `path::SIDES`; `sides-ab` (with AURORA_PROFILE) two seconds of
+/// `sides`, then two of the new path.
 fn cycle() -> &'static [u32] {
     static CYCLE: OnceLock<Vec<u32>> = OnceLock::new();
     let profile = std::env::var_os("AURORA_PROFILE").is_some();
@@ -60,7 +88,9 @@ fn cycle() -> &'static [u32] {
         Ok("merge") if profile => vec![path::SEPARATE, path::NEW, path::NEW],
         Ok("splits") => vec![path::VERTEX_SPLITS],
         Ok("separate") => vec![path::SEPARATE],
-        Ok("" | "0" | "ab" | "merge") | Err(_) => vec![path::NEW],
+        Ok("sides") => vec![path::BOTH_SIDES],
+        Ok("sides-ab") if profile => vec![path::BOTH_SIDES, path::BOTH_SIDES, path::NEW, path::NEW],
+        Ok("" | "0" | "ab" | "merge" | "sides-ab") | Err(_) => vec![path::NEW],
         Ok(_) => vec![path::LEGACY],
     })
 }
@@ -97,6 +127,7 @@ pub fn path_name(bits: u32) -> &'static str {
         path::NEW => "new",
         path::LEGACY => "legacy",
         path::SEPARATE => "separate",
+        path::BOTH_SIDES => "both-sides",
         _ => "splits",
     }
 }
@@ -270,6 +301,7 @@ pub fn cascade_caster_planes(
     near: [f32; 3],
     far: [f32; 3],
     texel: [f32; 3],
+    reach: f32,
 ) -> [[[f32; 4]; SHADOW_PLANES]; 3] {
     let (tan_x, tan_y) = (view.tan_x * 1.02, view.tan_y * 1.02);
     // a distance from the camera is the shortest depth along the view's
@@ -283,15 +315,17 @@ pub fn cascade_caster_planes(
             (near[k] * corner_cos * 0.98 - 0.05).max(view.near * 0.5),
             far[k] * 1.05 + 1.0,
         );
-        caster_planes(&corners, light, lookup_margin(k, texel[k]))
+        caster_planes(&corners, light, lookup_margin(k, texel[k], reach))
     })
 }
 
 /// What a lookup of cascade `k` reads around its point, in metres: the
 /// filter's taps and the normal offset (0.02 + 0.04 k) of `cascade_shadow`
-/// (common.wgsl), and a little more.
-pub fn lookup_margin(k: usize, texel: f32) -> f32 {
-    FILTER_TEXELS * texel + 0.02 + 0.04 * k as f32 + 0.05
+/// (common.wgsl), and a little more. `reach`: how far the soft shadows'
+/// blocker search and filter read from the point (soft_shadows.rs
+/// `search_radius`), 0 without them: the planes are then those of before.
+pub fn lookup_margin(k: usize, texel: f32, reach: f32) -> f32 {
+    FILTER_TEXELS * texel + 0.02 + 0.04 * k as f32 + 0.05 + reach
 }
 
 /// Depth a cascade keeps on each side of its square, along the light
@@ -508,7 +542,7 @@ mod tests {
         let light = Vec3::new(0.3, -0.2, -0.8).normalize();
         for pixel_splits in [false, true] {
             let (near, far) = cascade_reach(splits, pixel_splits);
-            let planes = cascade_caster_planes(&view, light, near, far, texel);
+            let planes = cascade_caster_planes(&view, light, near, far, texel, 0.0);
             for k in 0..3 {
                 for i in 0..2000 {
                     // a pixel: a direction of the view, a distance the cascade is read at
@@ -528,7 +562,7 @@ mod tests {
             // a caster 3 m ahead of the camera, light straight down: in the
             // first cascade, in the others only while they have no nearest
             // receiver
-            let planes = cascade_caster_planes(&view, -Vec3::Z, near, far, texel);
+            let planes = cascade_caster_planes(&view, -Vec3::Z, near, far, texel, 0.0);
             let caster = eye + Vec3::new(1.0, 0.2, -0.1).normalize() * 3.0;
             assert!(casts_into(&planes[0], caster, 0.2));
             assert_eq!(casts_into(&planes[1], caster, 0.2), !pixel_splits);

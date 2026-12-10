@@ -1,7 +1,45 @@
-//! Contacts window, port of Firestorm's FSFloaterContacts and
-//! FSPanelContactSets (indra/newview/fsfloatercontacts.cpp,
-//! fspanelcontactsets.cpp, floater_fs_contacts.xml,
-//! panel_fs_contacts_{friends,groups,sets}.xml, originally LGPL 2.1): the
+// Original copyright notices of the code this file ports or follows, from the
+// Second Life viewer and Firestorm sources (indra/):
+//   newview/fscommon.cpp, newview/fscommon.h
+//     Copyright (c) 2012 Ansariel Hiller @ Second Life
+//     originally LGPL 2.1 only
+//   newview/fscontactsfriendsmenu.cpp, newview/fscontactsfriendsmenu.h
+//     Copyright (c) 2014 Ansariel Hiller @ Second Life
+//     originally LGPL 2.1 only
+//   newview/fsfloateraddtocontactset.cpp,
+//   newview/fsfloatercontactsetconfiguration.cpp,
+//   newview/fsfloatercontactsetconfiguration.h,
+//   newview/fspanelcontactsets.cpp, newview/fspanelcontactsets.h
+//     (C) 2013 Cinder Roxley @ Second Life
+//     Boost Software License 1.0
+//   newview/fsfloatercontacts.cpp, newview/fsfloatercontacts.h
+//     Copyright (C) 2013, The Phoenix Firestorm Project, Inc.
+//     originally LGPL 2.1 only
+//   newview/lggcontactsets.cpp, newview/lggcontactsets.h
+//     Copyright (C) 2011 Greg Hendrickson (LordGregGreg Back)
+//     originally LGPL 2.1 or later
+//   newview/llavataractions.cpp, newview/llavataractions.h, llui/llbutton.cpp,
+//   llui/llbutton.h, newview/llfloateravatarpicker.cpp,
+//   newview/llfloateravatarpicker.h, newview/llfloatergroupinvite.cpp,
+//   newview/llfloatergroupinvite.h, llrender/llfontgl.cpp,
+//   llrender/llfontgl.h, newview/llgroupactions.cpp, newview/llgroupactions.h,
+//   newview/llgrouplist.cpp, newview/llgrouplist.h, llui/llmultifloater.cpp,
+//   llui/llmultifloater.h, llui/llscrolllistctrl.cpp, llui/llscrolllistctrl.h,
+//   newview/roles_constants.h
+//     Copyright (C) 2010, Linden Research, Inc.
+//     originally LGPL 2.1 only
+// Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
+// Project, Inc. Translated to Rust and modified by the Aurora Viewer
+// contributors from October 2026 on (dates in the Git history). LGPL 2.1 code
+// is distributed here under GPL-3.0-or-later.
+// See NOTICE.md.
+
+//! Contacts window, port of Firestorm's FSFloaterContacts
+//! (indra/newview/fsfloatercontacts.cpp, floater_fs_contacts.xml,
+//! panel_fs_contacts_{friends,groups,sets}.xml, originally LGPL 2.1) and
+//! FSPanelContactSets (fspanelcontactsets.cpp, originally under the Boost
+//! Software License, Copyright (C) 2013 Cinder Roxley: its notice is at the
+//! top of `ui/people/sets.rs` and in NOTICE.md): the
 //! first tab of the Conversations window (or its own window once torn off,
 //! ContactsTornOff) with three tabs:
 //! - "Friends": the friend list (multi-selection, online first, configurable
@@ -17,7 +55,7 @@ use super::{menu, widgets};
 use crate::theme::Palette;
 use crate::world::World;
 use crate::world::contact_sets::{self, ContactSets};
-use crate::world::names::{AvatarName, NameOptions};
+use crate::world::names::{AvatarName, NameOptions, NameScope};
 use crate::world::social::rights;
 use aurora_net::NetCommand;
 use egui::{Color32, RichText, Sense, Stroke, Vec2};
@@ -27,7 +65,14 @@ use uuid::Uuid;
 
 pub(crate) mod drag;
 mod importing;
+mod quick_sort;
+mod set_editor;
+mod set_options;
 mod visuals;
+
+pub use set_editor::DemoScroll;
+pub(crate) use set_editor::EditorTab;
+pub(crate) use visuals::{TileNumber, set_tile, set_tile_number};
 #[cfg(test)]
 mod window_tests;
 
@@ -95,12 +140,31 @@ impl Default for ContactsSettings {
     }
 }
 
+/// Where Contacts shows, as FSFloaterContacts::onOpen decides it
+/// (indra/newview/fsfloatercontacts.cpp): its own window while
+/// ContactsTornOff, the first tab of the Conversations window otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// The first tab of the Conversations window (LLMultiFloater::addFloater).
+    Docked,
+    /// Its own window (ContactsTornOff).
+    TornOff,
+}
+
+pub fn placement(torn_off: bool) -> Placement {
+    if torn_off { Placement::TornOff } else { Placement::Docked }
+}
+
 pub enum ContactsAction {
     Im(Uuid),
     /// Call the friends chosen: one directly, several in a conference
     /// (LLAvatarActions::startCall / startAdhocCall).
     Call(Vec<Uuid>),
     Profile(Uuid),
+    /// "Profile" of the friends tab: it opens under RLVa's `@shownames`
+    /// too, as the list names its friends (`NameScope::Roster`;
+    /// FSFloaterContacts::onViewProfileButtonClicked has no test).
+    RosterProfile(Uuid),
     OfferTeleport(Uuid),
     /// The OfferTeleport prompt was confirmed: send the invitation.
     SendTeleportOffer {
@@ -197,6 +261,8 @@ pub fn demo_selection(world: &World, mode: &str) -> (Vec<Uuid>, Option<Uuid>) {
 #[derive(Default)]
 pub struct ContactsUi {
     import_job: Option<importing::Job>,
+    /// An import whose file a save thread is writing, with its account.
+    import_saving: Option<(Uuid, Box<crate::world::contact_sets::importing::Saving>)>,
     friend_filter: String,
     friends_sel: Vec<Uuid>,
     friends_anchor: Option<Uuid>,
@@ -224,9 +290,20 @@ pub struct ContactsUi {
     /// `ResponseMode::ALL`, as typed: saved when the field loses the focus
     /// or the window closes (the Legacy Viewer's commit on focus lost).
     response_edit: Option<(String, [String; 3])>,
+    /// A name typed in the editor for a set left before it was applied:
+    /// (that set, the name).
+    pending_rename: Option<(String, String)>,
     /// AURORA_DEMO_SET_NOTICES=config-responses|config-bottom: the window
     /// scrolled down to the set's responses, or to its end.
     pub demo_scroll: Option<DemoScroll>,
+    /// The set editor's tab, badge grid and preview distance.
+    pub(crate) editor: set_editor::EditorUi,
+    /// The options shared by every set (the gear of People's sets), and
+    /// whether they were just asked for (shown whole and in front).
+    options_open: bool,
+    options_raise: bool,
+    /// Quick sort of the friends in no set, while its window is open.
+    quick_sort: Option<quick_sort::QuickSort>,
     /// Height under the group and contact set lists (the count line),
     /// measured each frame.
     groups_footer: f32,
@@ -250,13 +327,13 @@ impl ContactsUi {
         self.group_filter = text.to_owned();
     }
 
-    /// "Add..." of the friend list: the resident picker.
+    /// "Add…" of the friend list: the resident picker.
     pub fn pick_new_friend(&mut self) {
         self.pick_for = Some(PickFor::Friend);
         self.picker.open(PICKER_ID, false);
     }
 
-    /// "Become friends" of any menu (AddFriendWithMessage).
+    /// "Add friend" of any menu (AddFriendWithMessage).
     pub fn ask_friendship(&mut self, to: Uuid) {
         self.dialog = Some(Dialog::Friendship {
             to,
@@ -264,7 +341,7 @@ impl ContactsUi {
         });
     }
 
-    /// "Remove this friend" of any menu (RemoveFromFriends).
+    /// "Remove friend" of any menu (RemoveFromFriends).
     pub fn ask_remove_friend(&mut self, id: Uuid) {
         self.dialog = Some(Dialog::RemoveFriends(vec![id]));
     }
@@ -317,7 +394,7 @@ impl ContactsUi {
         self.dialog = Some(Dialog::ModifyRights { friend, rights, grant });
     }
 
-    /// "Add..." of a contact set: the resident picker, several at once.
+    /// "Add…" of a contact set: the resident picker, several at once.
     pub fn pick_for_set(&mut self, set: &str) {
         self.pick_for = Some(PickFor::Set(set.to_owned()));
         self.picker.open(PICKER_ID, true);
@@ -335,7 +412,7 @@ impl ContactsUi {
         self.ask_new_set_for(Vec::new());
     }
 
-    /// "New contact setâ€¦" of a resident's menu: the new set's name asked
+    /// "New contact set…" of a resident's menu: the new set's name asked
     /// (AddNewContactSet), then these residents added to it.
     pub fn ask_new_set_for(&mut self, ids: Vec<Uuid>) {
         self.new_set_members = ids;
@@ -357,8 +434,61 @@ impl ContactsUi {
 
     /// FSFloaterContactSetConfiguration on `set`: name, color, sorting.
     pub fn configure_set(&mut self, set: &str) {
+        if let Some(old) = self.config.clone()
+            && old != set
+        {
+            self.editor = set_editor::EditorUi::default();
+            // a name still being typed for the set left: applied on the
+            // editor's next frame (it has the world)
+            if self.rename.trim() != old {
+                self.pending_rename = Some((old, std::mem::take(&mut self.rename)));
+            }
+        } else if self.config.is_none() {
+            self.editor = set_editor::EditorUi::default();
+        }
         self.rename = set.to_owned();
         self.config = Some(set.to_owned());
+        self.editor.raise = true;
+    }
+
+    /// The set editor on `set`, at one of its tabs (the demo's captures).
+    pub fn configure_set_at(&mut self, set: &str, tab: EditorTab) {
+        self.configure_set(set);
+        self.editor.tab = tab;
+    }
+
+    /// The set editor's badge grid unfolded, or its marker shown (the
+    /// demo's captures).
+    pub fn demo_editor(&mut self, badges: bool, marker: bool) {
+        self.editor.badges_open = badges;
+        self.editor.reveal_badges = badges;
+        self.editor.reveal_marker = marker;
+    }
+
+    /// The nickname of `ids`, asked (SetAlias); the first one's nickname
+    /// is offered to edit.
+    pub fn ask_nickname(&mut self, world: &World, ids: Vec<Uuid>) {
+        if ids.is_empty() {
+            return;
+        }
+        let alias = ids
+            .first()
+            .and_then(|id| world.contact_sets.pseudonym(id))
+            .filter(|a| *a != contact_sets::DN_REMOVED)
+            .unwrap_or_default()
+            .to_owned();
+        self.dialog = Some(Dialog::SetAlias { ids, alias });
+    }
+
+    /// The window of the options shared by every set.
+    pub fn open_set_options(&mut self) {
+        self.options_open = true;
+        self.options_raise = true;
+    }
+
+    /// Quick sort of the friends in no set, as they are now.
+    pub fn open_quick_sort(&mut self, world: &World) {
+        self.quick_sort = Some(quick_sort::QuickSort::new(world));
     }
 }
 
@@ -366,11 +496,26 @@ impl ContactsUi {
 /// (FSPanelContactSets' buttons), applied to the world by the app.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SetEdit {
-    Add { set: String, ids: Vec<Uuid> },
-    Move { from: String, to: String, ids: Vec<Uuid> },
-    Nickname { ids: Vec<Uuid>, alias: String },
+    Add {
+        set: String,
+        ids: Vec<Uuid>,
+    },
+    Move {
+        from: String,
+        to: String,
+        ids: Vec<Uuid>,
+    },
+    Nickname {
+        ids: Vec<Uuid>,
+        alias: String,
+    },
     ClearNickname(Vec<Uuid>),
     RemoveDisplayName(Vec<Uuid>),
+    /// A set dragged to `index` of the priority order (0 is the highest).
+    Reorder {
+        set: String,
+        index: usize,
+    },
 }
 
 /// Apply `edit` to the contact sets (non-friends become extra avatars, as
@@ -391,13 +536,21 @@ pub fn apply_set_edit(world: &mut World, edit: SetEdit) {
         }
         SetEdit::ClearNickname(ids) => sets.clear_pseudonym(&ids, is_friend),
         SetEdit::RemoveDisplayName(ids) => sets.remove_display_name(&ids, is_friend),
+        SetEdit::Reorder { set, index } => sets.move_priority_to(&set, index),
     }
 }
 
 /// The confirmations and prompts, shown whether the contact list is open
 /// or not (they are also asked from the other right-click menus and from
-/// People), and the configuration window of a contact set.
-pub fn dialog_windows(ctx: &egui::Context, p: &Palette, world: &mut World, st: &mut ContactsUi) -> Vec<ContactsAction> {
+/// People), the editor of a contact set, the options of all sets and
+/// Quick sort (`pics`: the residents' profile pictures).
+pub fn dialog_windows(
+    ctx: &egui::Context,
+    p: &Palette,
+    world: &mut World,
+    st: &mut ContactsUi,
+    pics: &HashMap<Uuid, egui::TextureHandle>,
+) -> Vec<ContactsAction> {
     importing::poll(world, st);
     let mut actions = Vec::new();
     // the resident picker shared with About Land (LLFloaterAvatarPicker),
@@ -411,7 +564,9 @@ pub fn dialog_windows(ctx: &egui::Context, p: &Palette, world: &mut World, st: &
         picked(world, st, PickFor::Set(set), ids);
     }
     dialogs(ctx, p, world, st, &mut actions);
-    set_config_window(ctx, p, world, st);
+    set_editor::window(ctx, p, world, st, pics);
+    set_options::window(ctx, p, world, st);
+    quick_sort::window(ctx, p, world, st, pics);
     actions
 }
 
@@ -670,7 +825,7 @@ pub fn panel(
     actions
 }
 
-/// The torn-off Contacts window (floater_fs_contacts.xml, 396 Ã— 390); its
+/// The torn-off Contacts window (floater_fs_contacts.xml, 396 × 390); its
 /// title bar button docks it back into Conversations. It shows what the
 /// docked tab shows (#961): People's friends tab in Aurora's look
 /// (`friends`, the same pane state as the docked tab, so the filter,
@@ -719,10 +874,10 @@ pub fn window(
 
 /// The resident picker of the contacts window: what it was opened for.
 enum PickFor {
-    /// "Add..." of the friend list (LLFloaterAvatarPicker with
+    /// "Add…" of the friend list (LLFloaterAvatarPicker with
     /// isItemsFreeOfFriends).
     Friend,
-    /// "Add..." of a contact set.
+    /// "Add…" of a contact set.
     Set(String),
 }
 
@@ -733,8 +888,8 @@ const PICKER_ID: &str = "contacts_avatar_picker";
 fn picked(world: &mut World, st: &mut ContactsUi, what: PickFor, ids: Vec<Uuid>) {
     match what {
         PickFor::Friend => {
-            // onAvatarPicked â†’ requestFriendshipDialog; Firestorm's picker
-            // refuses friends (isItemsFreeOfFriends), the shared one does not
+            // onAvatarPicked → requestFriendshipDialog; the Legacy Viewer's
+            // picker refuses friends (isItemsFreeOfFriends), the shared one does not
             match ids.iter().find(|id| **id != world.agent_id && !world.social.is_friend(id)) {
                 Some(to) => {
                     st.dialog = Some(Dialog::Friendship {
@@ -744,7 +899,7 @@ fn picked(world: &mut World, st: &mut ContactsUi, what: PickFor, ids: Vec<Uuid>)
                 }
                 None => {
                     if let Some(id) = ids.first() {
-                        let name = world.social.name_of(id);
+                        let name = world.social.name_in(NameScope::Roster, id);
                         world.system_notice(
                             aurora_i18n::tr!("ui-contacts-is-already-your-friend", name = name.to_string()),
                             crate::world::notice_topics::Topic::People,
@@ -782,14 +937,14 @@ fn friend_rows(world: &World, settings: &ContactsSettings, filter: &str) -> Vec<
         .friends
         .iter()
         .map(|f| {
-            let (user, display, full) = match names.get(&f.id) {
+            let (user, display, full) = match names.get_in(NameScope::Roster, &f.id) {
                 Some(n) => (
                     n.user_name_for_display(&o),
                     n.display(&o),
                     full_name(n, &o, settings.full_name_display_first),
                 ),
                 None => {
-                    let legacy = world.social.names.get(&f.id).cloned().unwrap_or_else(|| "â€¦".into());
+                    let legacy = world.social.names.get(&f.id).cloned().unwrap_or_else(|| "…".into());
                     (legacy.clone(), legacy.clone(), legacy)
                 }
             };
@@ -815,7 +970,7 @@ fn friend_rows(world: &World, settings: &ContactsSettings, filter: &str) -> Vec<
                 color,
             }
         })
-        .filter(|r| super::people::matches_name(world, &r.id, &r.full, filter))
+        .filter(|r| super::people::matches_name(world, NameScope::Roster, &r.id, &r.full, filter))
         .collect();
     // sortFriendList: by username or display name, then online first
     rows.sort_by_cached_key(|r| {
@@ -918,6 +1073,22 @@ fn friend_table(
     // follow them
     let rows_w = width - widgets::scroll_strip(ui);
     let name_w = ((rows_w - status_w - rights_w - 4.0) / names.len().max(1) as f32).max(40.0);
+    // A click anywhere in the list takes the keyboard, then the first letters
+    // of a name jump to that friend (LLScrollListCtrl::handleUnicodeCharHere).
+    let focus = ui.make_persistent_id("contacts-friends-type-ahead");
+    let current = st.friends_sel.first().copied();
+    let navigation = crate::ui::people::type_ahead::Navigation::new(ui, focus, current, || {
+        rows.iter()
+            .map(|r| crate::ui::people::type_ahead::Entry {
+                id: r.id,
+                names: [r.user.as_str(), r.display.as_str(), r.full.as_str()],
+            })
+            .collect()
+    });
+    if let Some(id) = navigation.chosen {
+        st.friends_sel = vec![id];
+        st.friends_anchor = Some(id);
+    }
     // header
     let (hrect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
     ui.painter().rect_filled(hrect, 0.0, p.field);
@@ -984,6 +1155,7 @@ fn friend_table(
                             == Some(r.id),
                     );
                     resp.dnd_set_drag_payload(super::call_invite::PersonDrag(r.id));
+                    navigation.row(ui, &resp, rect, r.id);
                     if !ui.is_rect_visible(rect) {
                         continue;
                     }
@@ -1067,7 +1239,17 @@ fn friend_menu(
 ) {
     let friend = world.social.friends.iter().find(|f| f.id == id);
     let online = friend.is_some_and(|f| f.online);
-    let here = context::avatar_position(world, &id).is_some();
+    // The list names the friend: while RLVa hides them around us, nothing
+    // of the menu points at them in the world, or it would tell which
+    // stranger they are (stricter than menu_fs_contacts_friends.xml, whose
+    // "Zoom in" has no `@shownames` test). Map rights still locate them.
+    let named_around = world.rlva_shows_name(NameScope::World, id);
+    let here = named_around && context::avatar_position(world, &id).is_some();
+    let locatable = if named_around {
+        world.can_locate_avatar(id)
+    } else {
+        world.social.can_map_friend(id)
+    };
     // the selection when the clicked row is part of it
     let ids = if st.friends_sel.contains(&id) {
         st.friends_sel.clone()
@@ -1075,7 +1257,7 @@ fn friend_menu(
         vec![id]
     };
     if menu::item(ui, p, "user-filled", aurora_i18n::tr!("common-view-profile")) {
-        actions.push(ContactsAction::Profile(id));
+        actions.push(ContactsAction::RosterProfile(id));
     }
     if menu::item(ui, p, "message-circle-filled", aurora_i18n::tr!("ui-contacts-send-im")) {
         actions.push(ContactsAction::Im(id));
@@ -1103,16 +1285,10 @@ fn friend_menu(
     if menu::item_if(ui, p, "zoom-in-filled", aurora_i18n::tr!("common-zoom-2"), here) {
         context::request(ui.ctx(), CtxAction::ZoomAvatar(id));
     }
-    if menu::item_if(
-        ui,
-        p,
-        "location-filled",
-        aurora_i18n::tr!("common-teleport-to"),
-        world.can_locate_avatar(id),
-    ) {
+    if menu::item_if(ui, p, "location-filled", aurora_i18n::tr!("common-teleport-to"), locatable) {
         context::request(ui.ctx(), CtxAction::TeleportToAvatar(id));
     }
-    if menu::item_if(ui, p, "map", aurora_i18n::tr!("common-show-on-map-2"), world.can_locate_avatar(id)) {
+    if menu::item_if(ui, p, "map", aurora_i18n::tr!("common-show-on-map-2"), locatable) {
         context::request(ui.ctx(), CtxAction::ShowOnMap(id));
     }
     if menu::item_if(ui, p, "send-filled", aurora_i18n::tr!("common-offer-teleport"), online) {
@@ -1121,7 +1297,13 @@ fn friend_menu(
     if menu::item_if(ui, p, "car-filled", aurora_i18n::tr!("common-request-teleport"), online) {
         st.ask_teleport_request(id, world.status.cfg.reject_teleports);
     }
-    if menu::item(ui, p, "coin-filled", aurora_i18n::tr!("common-pay")) {
+    if menu::item_if(
+        ui,
+        p,
+        "coin-filled",
+        aurora_i18n::tr!("common-pay"),
+        context::can_pay_resident(world),
+    ) {
         context::request(ui.ctx(), CtxAction::PayResident(id));
     }
     menu::todo(ui, p, "current-location-filled", aurora_i18n::tr!("common-follow"));
@@ -1130,7 +1312,7 @@ fn friend_menu(
     }
     menu::separator(ui, p);
     if menu::item(ui, p, "copy-filled", aurora_i18n::tr!("common-copy-name")) {
-        ui.ctx().copy_text(world.social.name_of(&id));
+        ui.ctx().copy_text(world.social.name_in(NameScope::Roster, &id));
     }
     if menu::item(ui, p, "link-filled", aurora_i18n::tr!("common-copy-url")) {
         ui.ctx().copy_text(format!("secondlife:///app/agent/{id}/about"));
@@ -1162,7 +1344,7 @@ fn friend_menu(
     }
 }
 
-/// "Options..." of the friend list menu: columns, sort, name format,
+/// "Options…" of the friend list menu: columns, sort, name format,
 /// and Legacy list presentation (onColumnDisplayModeChanged keeps one name
 /// column). These options never affect Aurora's rich rows.
 fn options_menu(ui: &mut egui::Ui, p: &Palette, s: &mut ContactsSettings) {
@@ -1297,7 +1479,7 @@ fn friend_buttons(ui: &mut egui::Ui, p: &Palette, world: &World, st: &mut Contac
         aurora_i18n::tr!("ui-contacts-show-their-picture-groups-and-other-useful-information"),
         n == 1,
     ) {
-        actions.push(ContactsAction::Profile(sel[0]));
+        actions.push(ContactsAction::RosterProfile(sel[0]));
     }
     if side_button(
         ui,
@@ -1326,7 +1508,8 @@ fn friend_buttons(ui: &mut egui::Ui, p: &Palette, world: &World, st: &mut Contac
         p,
         aurora_i18n::tr!("ui-contacts-pay"),
         aurora_i18n::tr!("ui-contacts-pay-help"),
-        n == 1,
+        // refreshUI: one friend, whom RLVa @pay lets us pay
+        n == 1 && context::can_pay_resident(world),
     ) {
         crate::ui::context::request(ui.ctx(), crate::ui::context::CtxAction::PayResident(sel[0]));
     }
@@ -1531,7 +1714,7 @@ fn group_row(
     }
     if resp.double_clicked() {
         if id.is_nil() {
-            if world.groups.active != id {
+            if world.groups.active != id && world.rlva_can_change_group() {
                 actions.push(ContactsAction::Net(NetCommand::ActivateGroup(id)));
             }
         } else {
@@ -1541,7 +1724,9 @@ fn group_row(
     menu::context_menu(&resp, p, |ui| group_menu(ui, p, world, st, id, actions));
 }
 
-/// Right-click menu of a group (menu_people_groups.xml).
+/// Right-click menu of a group (menu_people_groups.xml). Under @setgroup
+/// "Activate" is greyed, and "Leave" for the active group
+/// (LLGroupList::onContextMenuItemEnable, indra/newview/llgrouplist.cpp).
 fn group_menu(ui: &mut egui::Ui, p: &Palette, world: &mut World, st: &mut ContactsUi, id: Uuid, actions: &mut Vec<ContactsAction>) {
     let real = !id.is_nil();
     if menu::item_if(
@@ -1549,7 +1734,7 @@ fn group_menu(ui: &mut egui::Ui, p: &Palette, world: &mut World, st: &mut Contac
         p,
         "circle-check-filled",
         aurora_i18n::tr!("common-activate"),
-        world.groups.active != id,
+        world.groups.active != id && world.rlva_can_change_group(),
     ) {
         actions.push(ContactsAction::Net(NetCommand::ActivateGroup(id)));
     }
@@ -1582,7 +1767,13 @@ fn group_menu(ui: &mut egui::Ui, p: &Palette, world: &mut World, st: &mut Contac
         }
     }
     menu::separator(ui, p);
-    if menu::item_if(ui, p, "logout", aurora_i18n::tr!("common-quit"), real) {
+    if menu::item_if(
+        ui,
+        p,
+        "logout",
+        aurora_i18n::tr!("common-quit"),
+        real && world.rlva_can_leave_group(id),
+    ) {
         st.ask_leave_group(id);
     }
 }
@@ -1607,7 +1798,10 @@ fn group_buttons(ui: &mut egui::Ui, p: &Palette, world: &mut World, st: &mut Con
     if side_button(ui, p, aurora_i18n::tr!("ui-contacts-titles"), "", true) {
         actions.push(ContactsAction::GroupTitles);
     }
-    if side_button(ui, p, aurora_i18n::tr!("common-activate"), "", sel != world.groups.active) {
+    // FSFloaterContacts::updateGroupButtons has no RLVa test: under
+    // @setgroup the two buttons stay, and LLGroupActions::activate and
+    // leave do nothing
+    if side_button(ui, p, aurora_i18n::tr!("common-activate"), "", sel != world.groups.active) && world.rlva_can_change_group() {
         actions.push(ContactsAction::Net(NetCommand::ActivateGroup(sel)));
     }
     let pinned = world.groups.favorites.contains(&sel);
@@ -1624,7 +1818,7 @@ fn group_buttons(ui: &mut egui::Ui, p: &Palette, world: &mut World, st: &mut Con
     ) {
         world.groups.toggle_favorite(sel);
     }
-    if side_button(ui, p, aurora_i18n::tr!("common-quit"), "", real) {
+    if side_button(ui, p, aurora_i18n::tr!("common-quit"), "", real) && world.rlva_can_leave_group(sel) {
         st.dialog = Some(Dialog::LeaveGroup(sel));
     }
     ui.add_space(6.0);
@@ -1703,15 +1897,15 @@ fn sets_tab(
     let name_of = |id: &Uuid| {
         social
             .avatar_names
-            .get(id)
+            .get_in(NameScope::Roster, id)
             .map(|n| n.complete(&o))
             .or_else(|| social.names.get(id).cloned())
-            .unwrap_or_else(|| "â€¦".into())
+            .unwrap_or_else(|| "…".into())
     };
     let online = |id: &Uuid| social.friends.iter().any(|f| f.id == *id && f.online);
     let count = members.len();
     let filter = st.set_filter.trim().to_lowercase();
-    members.retain(|id| super::people::matches_name(world, id, &name_of(id), &filter));
+    members.retain(|id| super::people::matches_name(world, NameScope::Roster, id, &name_of(id), &filter));
     // FSPanelContactSets::updateAvatarListSorting
     if world.contact_sets.sorts_by_online(&choice) {
         members.sort_by_cached_key(|id| (!online(id), crate::natural_order::key(&name_of(id))));
@@ -1779,8 +1973,7 @@ fn sets_tab(
                 .clicked()
                     && mutable
                 {
-                    st.rename = choice.clone();
-                    st.config = Some(choice.clone());
+                    st.configure_set(&choice);
                 }
                 if icon_button(ui, p, "plus", aurora_i18n::tr!("ui-contacts-add-a-new-contact-set"), true).clicked() {
                     st.dialog = Some(Dialog::AddSet(aurora_i18n::tr!("ui-contacts-new-contact-set-2").into()));
@@ -2025,189 +2218,11 @@ fn set_buttons(
     }
 }
 
-/// FSFloaterContactSetConfiguration: name, color, sorting and appearance.
-/// Legacy list options live in the contact table's own Options menu.
-fn set_config_window(ctx: &egui::Context, p: &Palette, world: &mut World, st: &mut ContactsUi) {
-    let Some(set) = st.config.clone() else {
-        return;
-    };
-    let Some(cfg) = world.contact_sets.set(&set).cloned() else {
-        st.config = None;
-        return;
-    };
-    let mut open = true;
-    widgets::Floater::new(
-        "contact_set_config",
-        aurora_i18n::tr!("ui-contacts-configure", set = set.to_string()),
-        ctx.content_rect().center() - Vec2::new(160.0, 140.0),
-        Vec2::new(430.0, 650.0),
-    )
-    .show(ctx, p, &mut open, |ui| {
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut st.rename).desired_width(200.0));
-            if widgets::flat_button(ui, p, aurora_i18n::tr!("common-rename")).clicked() {
-                let new = st.rename.trim().to_owned();
-                if new != set {
-                    if world.contact_sets.rename_set(&set, &new) {
-                        st.config = Some(new.clone());
-                        if st.set_choice.as_deref() == Some(set.as_str()) {
-                            st.set_choice = Some(new);
-                        }
-                    } else {
-                        world.system_message(aurora_i18n::tr!(
-                            "ui-contacts-cannot-rename-contact-set-to-the-new-name-is",
-                            set = set.to_string(),
-                            new = new.to_string()
-                        ));
-                    }
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if let Some(c) = set_color_button(ui, p, "set_color", cfg.color) {
-                world.contact_sets.set_color(&set, c);
-            }
-            ui.label(RichText::new(aurora_i18n::tr!("common-color")).size(12.5).color(p.ink));
-        });
-        visuals::preview(ui, p, world, &set);
-        let mut area = egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 360.0).clamp(180.0, 420.0));
-        if st.demo_scroll == Some(DemoScroll::Bottom) {
-            st.demo_scroll = None;
-            area = area.vertical_scroll_offset(5000.0);
-        }
-        area.show(ui, |ui| {
-            let mut sort = cfg.sort_by_online;
-            if widgets::switch_labeled(ui, p, &mut sort, aurora_i18n::tr!("ui-contacts-sort-by-online-status")).changed() {
-                world.contact_sets.set_sort_by_online(&set, sort);
-            }
-            let mut notify = cfg.notify;
-            if widgets::switch_labeled(ui, p, &mut notify, aurora_i18n::tr!("ui-contacts-show-notifications"))
-                .on_hover_text(aurora_i18n::tr!("ui-contacts-show-notifications-tip"))
-                .changed()
-            {
-                world.contact_sets.set_notify(&set, notify);
-            }
-            let mut apart = cfg.separate_chats;
-            if widgets::switch_labeled(ui, p, &mut apart, aurora_i18n::tr!("ui-contacts-separate-chats"))
-                .on_hover_text(aurora_i18n::tr!("ui-contacts-separate-chats-tip"))
-                .changed()
-            {
-                world.contact_sets.set_separate_chats(&set, apart);
-            }
-            visuals::editor(ui, p, world, &set, &cfg.visuals);
-            widgets::divider(ui, p);
-            // after the set's own options, as floater_fs_contact_set_configuration.xml
-            set_responses(ui, p, world, st, &set, &cfg);
-            widgets::divider(ui, p);
-            ui.label(
-                RichText::new(aurora_i18n::tr!("ui-contacts-all-contact-sets"))
-                    .size(12.5)
-                    .strong()
-                    .color(p.ink),
-            );
-            ui.horizontal(|ui| {
-                if let Some(c) = set_color_button(ui, p, "default_color", world.contact_sets.default_color) {
-                    world.contact_sets.set_default_color(c);
-                }
-                ui.label(RichText::new(aurora_i18n::tr!("ui-contacts-default-color")).size(12.5).color(p.ink));
-            });
-            let mut toast = world.contact_sets.notices_toast;
-            if widgets::switch_labeled_wrapped(ui, p, &mut toast, aurora_i18n::tr!("ui-contacts-set-notices-toast")).changed() {
-                world.contact_sets.set_notices_toast(toast);
-            }
-            let mut chat = world.contact_sets.notices_chat;
-            if widgets::switch_labeled_wrapped(ui, p, &mut chat, aurora_i18n::tr!("ui-contacts-set-notices-chat")).changed() {
-                world.contact_sets.set_notices_chat(chat);
-            }
-        });
-    });
-    if !open {
-        save_responses(world, st, &set);
-        st.response_edit = None;
-        st.config = None;
-    }
-}
-
-/// The set's own automatic responses (set_autoresponse_* of
-/// floater_fs_contact_set_configuration.xml): a box per status mode, its
-/// text field greyed out while it is off.
-fn set_responses(ui: &mut egui::Ui, p: &Palette, world: &mut World, st: &mut ContactsUi, set: &str, cfg: &contact_sets::ContactSet) {
-    use contact_sets::{ResponseMode, SetResponse};
-    if st.response_edit.as_ref().is_none_or(|(name, _)| name != set) {
-        st.response_edit = Some((set.to_owned(), ResponseMode::ALL.map(|m| cfg.response(m).text.clone())));
-    }
-    let heading = ui.label(
-        RichText::new(aurora_i18n::tr!("ui-contacts-set-responses"))
-            .size(12.5)
-            .strong()
-            .color(p.ink),
-    );
-    if st.demo_scroll == Some(DemoScroll::Responses) {
-        st.demo_scroll = None;
-        heading.scroll_to_me(Some(egui::Align::TOP));
-    }
-    for (i, mode) in ResponseMode::ALL.into_iter().enumerate() {
-        let label = match mode {
-            ResponseMode::Busy => aurora_i18n::tr!("ui-contacts-set-response-busy"),
-            ResponseMode::Autorespond => aurora_i18n::tr!("ui-contacts-set-response-autorespond"),
-            ResponseMode::NonFriends => aurora_i18n::tr!("ui-contacts-set-response-nonfriends"),
-        };
-        // greyed under RLVa @sendim, like Preferences' do not disturb text
-        // (the world does not send it then)
-        let locked = mode == ResponseMode::Busy && world.rlva.has("sendim");
-        let mut enabled = cfg.response(mode).enabled;
-        let toggled = ui
-            .add_enabled_ui(!locked, |ui| widgets::checkbox(ui, p, &mut enabled, label).changed())
-            .inner;
-        let Some((_, texts)) = st.response_edit.as_mut() else {
-            return;
-        };
-        let field = ui.add_enabled(
-            enabled && !locked,
-            egui::TextEdit::multiline(&mut texts[i])
-                .desired_rows(2)
-                .desired_width(f32::INFINITY),
-        );
-        if toggled || field.lost_focus() {
-            let text = texts[i].clone();
-            world.contact_sets.set_response(set, mode, SetResponse { enabled, text });
-        }
-        ui.add_space(4.0);
-    }
-}
-
-/// Where AURORA_DEMO_SET_NOTICES scrolls a set's settings window.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DemoScroll {
-    Responses,
-    Bottom,
-}
-
-/// What is still typed in the response fields, when the window closes.
-fn save_responses(world: &mut World, st: &ContactsUi, set: &str) {
-    let Some((name, texts)) = &st.response_edit else {
-        return;
-    };
-    if name != set {
-        return;
-    }
-    for (i, mode) in contact_sets::ResponseMode::ALL.into_iter().enumerate() {
-        let Some(enabled) = world.contact_sets.set(set).map(|c| c.response(mode).enabled) else {
-            return;
-        };
-        let text = texts[i].clone();
-        world
-            .contact_sets
-            .set_response(set, mode, contact_sets::SetResponse { enabled, text });
-    }
-}
-
 // ------------------------------------------------------------------ dialogs
 
 /// Swatch of a contact set's color (linear, straight alpha, as egui's
 /// color button edited it): the new color when it changed.
-fn set_color_button(ui: &mut egui::Ui, p: &Palette, id: &str, color: [f32; 4]) -> Option<[f32; 4]> {
+pub(super) fn set_color_button(ui: &mut egui::Ui, p: &Palette, id: &str, color: [f32; 4]) -> Option<[f32; 4]> {
     let [r, g, b, a] = color;
     let mut srgba = Color32::from(egui::Rgba::from_rgba_unmultiplied(r, g, b, a)).to_srgba_unmultiplied();
     let changed = widgets::color_button(ui, p, id, &mut srgba, true).changed();
@@ -2220,7 +2235,7 @@ fn dialogs(ctx: &egui::Context, p: &Palette, world: &mut World, st: &mut Contact
     let Some(d) = st.dialog.as_mut() else {
         return;
     };
-    let name = |id: &Uuid| world.social.name_of(id);
+    let name = |id: &Uuid| world.social.name_in(NameScope::Roster, id);
     // removing a friend, a set or its members is the destructive answer
     let (icon, kind) = match d {
         Dialog::RemoveFriends(_) | Dialog::RemoveSet(_) | Dialog::RemoveFromSet { .. } => ("trash-filled", widgets::ActionKind::Danger),
@@ -2382,34 +2397,22 @@ fn dialogs(ctx: &egui::Context, p: &Palette, world: &mut World, st: &mut Contact
             } else {
                 usize::MAX
             };
-            let message_field = matches!(
-                d,
-                Dialog::Friendship { .. } | Dialog::TeleportRequest { .. } | Dialog::OfferTeleport { .. }
-            );
-            let hint = if message_field {
-                aurora_i18n::tr!("ui-contacts-message-hint")
-            } else {
-                aurora_i18n::tr!("ui-contacts-enter-to-confirm")
-            };
-            let buf = match d {
+            // (a message may stay empty; a set's or an alias's name may not)
+            let (buf, optional) = match d {
                 Dialog::Friendship { message, .. } | Dialog::TeleportRequest { message, .. } | Dialog::OfferTeleport { message, .. } => {
-                    message
+                    (message, true)
                 }
-                Dialog::AddSet(s) => s,
-                Dialog::SetAlias { alias, .. } => alias,
+                Dialog::AddSet(s) => (s, false),
+                Dialog::SetAlias { alias, .. } => (alias, false),
                 _ => unreachable!("dialog without input"),
             };
-            let r = ui
-                .add(
-                    egui::TextEdit::singleline(buf)
-                        .char_limit(limit)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(hint.to_owned()),
-                )
-                .on_hover_text(aurora_i18n::tr!("ui-contacts-enter-to-confirm"));
-            // Enter while the field has focus (or just gave it up) confirms â€”
-            // same pattern as script search. Relying on lost_focus alone missed
-            // presses that left the field focused, so Send never ran.
+            let mut field = egui::TextEdit::singleline(buf).char_limit(limit).desired_width(f32::INFINITY);
+            if optional {
+                field = field.hint_text(aurora_i18n::tr!("ui-contacts-message-optional-hint"));
+            }
+            let r = ui.add(field).on_hover_text(aurora_i18n::tr!("ui-contacts-enter-confirms-tip"));
+            // Enter in the field answers as the main button does, whether
+            // the field still holds the focus or has just given it up
             if (r.has_focus() || r.lost_focus()) && widgets::enter_pressed(ui) {
                 done = Some(true);
             }
@@ -2509,6 +2512,12 @@ mod tests {
     }
 
     #[test]
+    fn a_torn_off_contacts_stays_in_its_window() {
+        assert_eq!(placement(false), Placement::Docked);
+        assert_eq!(placement(true), Placement::TornOff);
+    }
+
+    #[test]
     fn selection_rules() {
         let order: Vec<Uuid> = (1..=5).map(id).collect();
         let (mut sel, mut anchor) = (Vec::new(), None);
@@ -2545,6 +2554,97 @@ mod tests {
             rights_after(all, rights::MAP_LOCATION, false),
             rights::ONLINE_STATUS | rights::MODIFY_OBJECTS
         );
+    }
+
+    /// Clicks the friend Map button (`friend_buttons`, main's rule from
+    /// #3429) with `sel` selected, and returns the context requests it made:
+    /// a disabled button makes none.
+    fn click_friend_map(world: &World, sel: &[Uuid]) -> Vec<CtxAction> {
+        use crate::ui::widgets::elide_tests::Frames;
+        use egui::{Event, PointerButton};
+
+        let mut st = ContactsUi {
+            friends_sel: sel.to_vec(),
+            ..Default::default()
+        };
+        let mut frames = Frames::new();
+        let p = crate::theme::Theme::default().palette();
+        let draw = |ui: &mut egui::Ui, st: &mut ContactsUi| {
+            friend_buttons(ui, &p, world, st, &mut Vec::new());
+        };
+        let labels = frames.run(Vec::new(), |ui| draw(ui, &mut st));
+        let point = labels
+            .iter()
+            .find(|text| text.source == aurora_i18n::tr!("ui-contacts-map"))
+            .expect("map button label is drawn")
+            .rect
+            .center();
+        for pressed in [true, false] {
+            frames.run(
+                vec![
+                    Event::PointerMoved(point),
+                    Event::PointerButton {
+                        pos: point,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+                |ui| draw(ui, &mut st),
+            );
+        }
+        context::take_requests(&frames.ctx)
+    }
+
+    fn mappable_friend(world: &mut World, friend: Uuid) {
+        world.social.friends.push(crate::world::social::Friend {
+            id: friend,
+            online: true,
+            rights_given: 0,
+            rights_has: rights::MAP_LOCATION,
+        });
+    }
+
+    #[test]
+    fn friend_map_button_follows_received_map_right() {
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let (friend, other) = (id(2), id(3));
+        mappable_friend(&mut world, friend);
+        let enabled = |world: &World, sel: &[Uuid]| !click_friend_map(world, sel).is_empty();
+        assert!(enabled(&world, &[friend]));
+        assert!(!enabled(&world, &[friend, other]), "one friend at a time");
+
+        world.social.friends[0].online = false;
+        assert!(!enabled(&world, &[friend]), "an offline friend has no position");
+        world.social.friends[0].online = true;
+        world.social.friends[0].rights_has = 0;
+        world.social.friends[0].rights_given = rights::MAP_LOCATION;
+        assert!(!enabled(&world, &[friend]), "only rights received from the friend count");
+
+        world.social.friends[0].rights_has = rights::MAP_LOCATION;
+        world.rlva.configure(true);
+        world.apply(aurora_net::NetEvent::Chat(aurora_net::ChatMessage {
+            from_name: "Controller".into(),
+            source_id: id(4),
+            owner_id: world.agent_id,
+            source_type: aurora_net::ChatSourceType::Object,
+            chat_type: aurora_net::ChatType::OwnerSay,
+            position: glam::Vec3::ZERO,
+            message: "@showworldmap=n".into(),
+            region: None,
+        }));
+        assert!(world.rlva.has("showworldmap"));
+        assert!(!enabled(&world, &[friend]), "@showworldmap hides the map");
+    }
+
+    #[test]
+    fn clicking_the_friend_map_button_requests_map_tracking() {
+        let (friend, mut world) = (id(2), World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load())));
+        mappable_friend(&mut world, friend);
+        assert!(matches!(
+            click_friend_map(&world, &[friend]).as_slice(),
+            [CtxAction::ShowOnMap(id)] if *id == friend
+        ));
     }
 
     #[test]

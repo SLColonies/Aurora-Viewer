@@ -1,3 +1,15 @@
+// Original copyright notices of the code this file ports or follows, from the
+// Second Life viewer and Firestorm sources (indra/):
+//   newview/llappviewer.cpp, newview/llappviewer.h, llrender/llgl.cpp,
+//   newview/llstartup.cpp, newview/llstartup.h
+//     Copyright (C) 2010-2026, Linden Research, Inc.
+//     originally LGPL 2.1 only
+// Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
+// Project, Inc. Translated to Rust and modified by the Aurora Viewer
+// contributors from October 2026 on (dates in the Git history). LGPL 2.1 code
+// is distributed here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! Aurora Viewer — a Second Life client in Rust (wgpu / Vulkan).
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -13,6 +25,8 @@ mod autoreplace;
 mod avatar_align;
 mod avatar_studio;
 mod blender_live;
+#[cfg(any(windows, target_os = "linux"))]
+mod dlss_install;
 // Bug report form, disabled for now: "Report a bug" (login screen, top bar,
 // crash window) opens GitHub's issue chooser in the browser instead
 // (`links::NEW_ISSUE`). Its code stays in the tree, out of the build
@@ -36,12 +50,27 @@ mod deep_profile;
 mod demo;
 mod destination_guide;
 mod dev_toolbox;
+mod director;
+mod director_anim;
+mod director_capture;
+mod director_ffmpeg;
+mod director_keys;
+mod director_library;
+mod director_montage;
+mod director_render;
+mod director_thumbs;
+mod director_titles;
+mod disable_glass;
 mod disk_io;
 mod dof;
+mod editor_sync;
 mod external_url;
+mod far_terrain;
 mod fast_hash;
+mod film_sound;
 mod frame_par;
 mod frame_profile;
+mod game_control;
 mod gestures;
 mod gif_search;
 mod gpu_driver;
@@ -59,6 +88,7 @@ mod interface_colors;
 mod joystick;
 mod keybinds;
 mod keywords;
+mod language_file;
 mod legacy_profile;
 mod link_preview;
 mod link_trust;
@@ -72,20 +102,38 @@ mod login_wait;
 mod lsl_keywords;
 #[cfg(target_os = "macos")]
 mod mac_quit;
+#[cfg(target_os = "macos")]
+mod mac_window_menu;
 mod machine_id;
 mod media;
+mod motion_blur;
 mod movement;
 mod natural_order;
 mod net_adapters;
 mod net_profile;
+mod object_stage;
+mod oiia;
+mod omnifilter;
+mod open_files;
 mod open_path;
+mod outside;
 mod overlay_hooks;
 mod own_motion;
 mod physics_editor;
+mod pose_stand;
+mod proxy;
 mod raw_mouse;
+mod recorder;
 mod report_abuse;
+mod save_retry;
+mod saves;
 mod scene;
+mod screen_info;
+#[cfg(any(target_os = "linux", test))]
+mod screen_power;
 mod screen_rate;
+#[cfg(target_os = "linux")]
+mod session_lock;
 mod settings;
 mod shape_editor;
 mod slapp;
@@ -106,9 +154,16 @@ mod ui_sound;
 mod uninstall;
 mod updater;
 mod url_scheme;
+mod vehicle_hud;
 mod voice;
+#[cfg(target_os = "linux")]
+mod wayland_queue;
 mod wearable_editor;
 mod weather;
+#[cfg(any(windows, test))]
+mod wide_chars;
+mod window_display;
+mod window_hidden;
 mod window_hold;
 mod window_show;
 mod world;
@@ -151,6 +206,12 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     cli::get();
+    // the stochastic transparency's measurement switches that weaken it
+    // (AURORA_ST_GUARDS) are read by development builds alone
+    aurora_render::oit_stochastic::set_development_build(env!("AURORA_BUILD_PROFILE") != "release");
+    // the shader reload (Dev Toolbox T2, AURORA_SHADER_RELOAD) reads the
+    // source checkout: development builds alone
+    aurora_render::shader_reload::set_development_build(env!("AURORA_BUILD_PROFILE") != "release");
     // without a window: before the crash watcher, the logs and the link
     // hand-off
     if cli::get().uninstall {
@@ -189,8 +250,18 @@ fn main() -> anyhow::Result<()> {
     aurora_i18n::select("default", cli::get().language.as_deref());
     crash::start();
     logging::init();
+    // #2970: a desktop's 1024 open files run out in a busy region
+    open_files::raise();
+    // Preferences › Network › Proxy: before the first connection of the
+    // viewer (LLStartUp::startLLProxy, at startup)
+    proxy::install(&settings::Settings::load().proxy);
+    // the interface language file, read with the settings before the log
+    language_file::report();
     if !cli::get().headless {
         splash::settings();
+        // started by an update: its helper waits while the start moves on
+        splash::report_to_update();
+        splash::test_slow_start();
     }
     // The loader scans the layer manifests (and may call their pre-instance
     // hooks): on a thread of its own, like the crash report's list of layers
@@ -243,7 +314,9 @@ fn main() -> anyhow::Result<()> {
     // the log writer thread ends with the process: its queue first
     logging::drain(logging::DRAIN_WAIT);
     crash::finished(result.is_ok());
-    result
+    // on Linux, ended here without the libraries' exit handlers, where the
+    // NVIDIA driver crashed after the session was marked closed
+    crash::end_process(result)
 }
 
 #[cfg(windows)]
@@ -312,15 +385,45 @@ fn run_headless() -> anyhow::Result<()> {
         cli::get().offscreen_gpu,
         cli::get().mcp_port.unwrap_or(3847)
     );
-    while running.load(std::sync::atomic::Ordering::Relaxed) && app.tick_headless() {
-        std::thread::sleep(std::time::Duration::from_millis(33));
+    const HEADLESS_TICK: std::time::Duration = std::time::Duration::from_millis(33);
+    while running.load(std::sync::atomic::Ordering::Relaxed) && !headless_stop_requested() {
+        let tick_start = std::time::Instant::now();
+        if !app.tick_headless() {
+            break;
+        }
+        let sleep_for = HEADLESS_TICK.saturating_sub(tick_start.elapsed());
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+    }
+    if app.mcp_shutdown_requested() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     app.shutdown_headless();
     slurl_handoff::release();
     aurora_render::pipeline_cache::flush(std::time::Duration::from_secs(2));
-    settings::Settings::wait_saved(std::time::Duration::from_secs(5));
+    saves::wait(std::time::Duration::from_secs(5));
     drop(app);
     Ok(())
+}
+
+#[cfg(unix)]
+static HEADLESS_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_headless_stop(_sig: libc::c_int) {
+    HEADLESS_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn headless_stop_requested() -> bool {
+    #[cfg(unix)]
+    {
+        HEADLESS_STOP.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 fn ctrlc_handler(running: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
@@ -332,10 +435,12 @@ fn ctrlc_handler(running: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Resu
         unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
             let ptr = FLAG.load(Ordering::SeqCst);
             if !ptr.is_null() {
+                // SAFETY: `FLAG` holds an `Arc::into_raw` pointer leaked for process lifetime, so `*ptr` stays valid.
                 unsafe { (*ptr).store(false, Ordering::SeqCst) };
             }
             1
         }
+        // SAFETY: `handler` has `extern "system"` ABI matching `PHANDLER_ROUTINE`.
         unsafe {
             if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(handler), 1) == 0 {
                 return Err("SetConsoleCtrlHandler failed".into());
@@ -343,7 +448,33 @@ fn ctrlc_handler(running: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Resu
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let _ = running;
+        HEADLESS_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: plain sigaction calls on zeroed structs we own; the
+            // handler only writes an atomic bool.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 {
+                    return Err(format!("sigaction read failed for signal {signal}"));
+                }
+                if old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_headless_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = 0;
+                libc::sigemptyset(&mut action.sa_mask);
+                if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                    return Err(format!("sigaction install failed for signal {signal}"));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = running;
         Ok(())
@@ -371,7 +502,8 @@ fn run_viewer() -> anyhow::Result<()> {
         .build_global();
 
     let mut event_loop = winit::event_loop::EventLoop::builder();
-    // the absolute positions of remote desktops made motions (raw_mouse.rs)
+    // the absolute positions of remote desktops made motions (raw_mouse.rs),
+    // and their emoji typed as two halves were lost (wide_chars.rs)
     #[cfg(windows)]
     raw_mouse::install(&mut event_loop);
     let event_loop = event_loop.build()?;
@@ -411,12 +543,21 @@ fn run_viewer() -> anyhow::Result<()> {
     // the pipelines compiled since the last save (made after the start:
     // another anti-aliasing, the photo passes…)
     aurora_render::pipeline_cache::flush(std::time::Duration::from_secs(2));
-    // a save asked on a way out other than `shutdown` (settings/saver.rs)
-    settings::Settings::wait_saved(std::time::Duration::from_secs(5));
+    // a save asked on a way out other than `shutdown` (saves.rs)
+    saves::wait(std::time::Duration::from_secs(5));
     // the browsers stop with the app; their private profiles are removed
     // while the plugins let go of their files
+    let restart_vr = app.requested_vr_restart();
+    let restart = app.requested_restart();
+    app.leak_session_at_exit();
     drop(app);
     media::private_profile::finish(std::time::Duration::from_secs(8));
+    world::tphistory::finish_writes();
     result?;
+    if let Some(mode) = restart_vr {
+        app::restart_with_vr(mode);
+    } else if restart {
+        app::restart_plain();
+    }
     Ok(())
 }

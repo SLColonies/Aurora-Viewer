@@ -36,6 +36,16 @@ pub enum McpError {
     PermissionDenied(String),
     #[error("viewer is not currently logged into a region or demo world")]
     NotInWorld,
+    /// The tool (or this path / option of it) does nothing yet: reported
+    /// instead of a success that did not happen.
+    #[error("not implemented: {0}")]
+    NotImplemented(String),
+    #[error("rate limit exceeded for '{category}': retry after {retry_after_ms}ms ({detail})")]
+    RateLimited {
+        category: String,
+        retry_after_ms: u64,
+        detail: String,
+    },
     #[error("{0}")]
     Internal(String),
 }
@@ -181,6 +191,7 @@ pub enum ViewerRequest {
     // Phase 0: Core Status, Capabilities, Leases & Dynamic Calls
     ConnectionStatus,
     CapabilitiesRefresh,
+    CapabilitiesSummary,
     ApplyRollbacks {
         actions: Vec<RollbackAction>,
     },
@@ -281,6 +292,17 @@ pub enum ViewerRequest {
         subject: Option<Uuid>,
     },
     FloaterList,
+    /// The open llDialog / llTextBox / permission prompts (script_prompts).
+    ScriptPromptList,
+    /// Answer one (script_prompt_respond): a button label, a text box's text,
+    /// grant or deny a permission request, or close it unanswered.
+    ScriptPromptRespond {
+        id: u64,
+        button: Option<String>,
+        text: Option<String>,
+        grant: Option<bool>,
+        ignore: bool,
+    },
     /// Every item of a prim's contents with its four permission masks, and the
     /// object's own properties (object_contents).
     ObjectContents {
@@ -376,12 +398,16 @@ pub enum ViewerRequest {
     /// Move items or folders into a folder (the inventory window's drag / cut and paste), read back.
     InventoryMove {
         ids: Vec<Uuid>,
-        folder: Uuid,
+        /// The destination folder, by id or (when None) by `folder_path`.
+        folder: Option<Uuid>,
+        folder_path: Option<String>,
     },
     /// Create a folder (the inventory menu's New Folder) under a parent (the root when None), read back.
     InventoryCreateFolder {
         name: String,
         parent: Option<Uuid>,
+        /// The parent by path when `parent` is None (the root when both are None).
+        parent_path: Option<String>,
     },
     /// Remove an item from a prim's contents, read back.
     TaskItemRemove {
@@ -402,17 +428,6 @@ pub enum ViewerRequest {
         name: String,
         body: String,
         replace: bool,
-    },
-    /// The open llDialog / llTextBox / permission prompts (script_prompts).
-    ScriptPromptList,
-    /// Answer one (script_prompt_respond): a button label, a text box's text,
-    /// grant or deny a permission request, or close it unanswered.
-    ScriptPromptRespond {
-        id: u64,
-        button: Option<String>,
-        text: Option<String>,
-        grant: Option<bool>,
-        ignore: bool,
     },
     FloaterOpen {
         name: String,
@@ -528,13 +543,14 @@ pub enum ViewerRequest {
         paths: Vec<String>,
         choice: Option<String>,
         include_textures: Option<bool>,
+        #[serde(default)]
+        include_skin_weights: Option<bool>,
+        #[serde(default)]
+        include_joint_positions: Option<bool>,
+        #[serde(default)]
+        lock_scale: Option<bool>,
         /// clear / upload: only these importer entries (status lists their ids)
         entry_ids: Vec<String>,
-        /// quote / upload: a rigged mesh's options, as the mesh panel's checkboxes
-        /// (Include skin weight, Include joint positions, Lock scale if joint position defined)
-        rig_skin: Option<bool>,
-        rig_joints: Option<bool>,
-        rig_lock_scale: Option<bool>,
     },
     InventoryRezObject {
         item_id: Uuid,
@@ -686,6 +702,8 @@ pub enum ViewerRequest {
         friction: Option<f32>,
         restitution: Option<f32>,
         gravity_multiplier: Option<f32>,
+        #[serde(default)]
+        animated_mesh: Option<bool>,
     },
     PrimSetMetadata {
         local_id: u32,
@@ -779,6 +797,171 @@ pub enum ViewerRequest {
         to: Vec<String>,
         message: Option<String>,
     },
+
+    // Phase 12 (MCP Phase 5): C3 Perception
+    Raycast {
+        mode: String,
+        origin: Option<[f32; 3]>,
+        target: Option<[f32; 3]>,
+        direction: Option<[f32; 3]>,
+        max_distance: f32,
+        include_avatars: bool,
+        include_terrain: bool,
+        include_phantom: bool,
+    },
+    ObjectInspect {
+        local_id: Option<u32>,
+        object_uuid: Option<Uuid>,
+        fetch: bool,
+        timeout_ms: u64,
+    },
+    RegionInfo {
+        x: Option<f32>,
+        y: Option<f32>,
+    },
+    MapLookup {
+        name: Option<String>,
+        grid_x: Option<u16>,
+        grid_y: Option<u16>,
+        timeout_ms: u64,
+    },
+    SearchPeople {
+        query: Option<String>,
+        resolve_uuids: Vec<Uuid>,
+        timeout_ms: u64,
+    },
+    SearchPlaces {
+        query: String,
+        category: i8,
+        pg: bool,
+        mature: bool,
+        adult: bool,
+        timeout_ms: u64,
+    },
+    AvatarProfile {
+        agent_id: Uuid,
+        refresh: bool,
+        timeout_ms: u64,
+    },
+    MediaInfo {
+        local_id: Option<u32>,
+        object_uuid: Option<Uuid>,
+        timeout_ms: u64,
+    },
+
+    // Phase 12 (MCP Phase 5): C4 Social & Comms
+    ImSessionRead {
+        session_id: Uuid,
+        limit: usize,
+    },
+    ImSessionSend {
+        session_id: Option<Uuid>,
+        group_id: Option<Uuid>,
+        target_uuid: Option<Uuid>,
+        participants: Vec<Uuid>,
+        message: Option<String>,
+        action: String,
+    },
+    ImTyping {
+        target_uuid: Option<Uuid>,
+        session_id: Option<Uuid>,
+        typing: bool,
+    },
+    SocialOffersList,
+    SocialOfferRespond {
+        notification_id: u64,
+        accept: bool,
+    },
+    TeleportOffer {
+        target_uuids: Vec<Uuid>,
+        message: String,
+        mode: String,
+    },
+    LandmarkCreate {
+        name: Option<String>,
+        folder_id: Option<Uuid>,
+        folder_path: Option<String>,
+        timeout_ms: u64,
+    },
+    TeleportLandmark {
+        item_id: Uuid,
+    },
+    SetHome,
+    TeleportHome,
+
+    // Phase 12 (MCP Phase 5): C5 Building, Scripting & Inventory Organization
+    PrimDuplicate {
+        local_ids: Vec<u32>,
+        offset: [f32; 3],
+        select_copy: bool,
+        timeout_ms: u64,
+    },
+    PrimSelect {
+        action: String,
+        local_ids: Vec<u32>,
+        extend: bool,
+    },
+    LinksetTransform {
+        root_local_id: Option<u32>,
+        local_ids: Vec<u32>,
+        translate: Option<[f32; 3]>,
+        rotate_deg: Option<[f32; 3]>,
+        pivot: Option<[f32; 3]>,
+        scale_factor: Option<[f32; 3]>,
+    },
+    BuildTransaction {
+        ops: Vec<Value>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    ScriptReset {
+        local_id: Option<u32>,
+        object_uuid: Option<Uuid>,
+        item_id: Option<Uuid>,
+        script_name: Option<String>,
+    },
+    ScriptSetRunning {
+        local_id: Option<u32>,
+        object_uuid: Option<Uuid>,
+        item_id: Option<Uuid>,
+        script_name: Option<String>,
+        running: bool,
+    },
+    PrimSetGltfMaterial {
+        local_id: u32,
+        face: Option<i32>,
+        asset_id: Option<Uuid>,
+        clear_override: bool,
+        spec: Value,
+    },
+    PrimSetMedia {
+        local_id: u32,
+        face: u8,
+        clear: bool,
+        spec: Value,
+    },
+    PrimSetSculpt {
+        local_id: u32,
+        sculpt_texture: Option<Uuid>,
+        sculpt_type: Option<String>,
+        invert: Option<bool>,
+        mirror: Option<bool>,
+        clear_sculpt: bool,
+        flexible: Option<Value>,
+        light: Option<Value>,
+    },
+    InventoryRename {
+        id: Uuid,
+        name: String,
+        description: Option<String>,
+        timeout_ms: u64,
+    },
+    InventoryCopy {
+        ids: Vec<Uuid>,
+        target_folder_id: Option<Uuid>,
+        target_folder_path: Option<String>,
+        as_links: bool,
+    },
 }
 
 /// Raw frame returned from the viewer/render pipeline before off-thread PNG encoding.
@@ -827,6 +1010,7 @@ impl ViewerRequest {
             ViewerRequest::EstateAccess { action, .. } => action != "list",
             ViewerRequest::ConnectionStatus
             | ViewerRequest::CapabilitiesRefresh
+            | ViewerRequest::CapabilitiesSummary
             | ViewerRequest::ApplyRollbacks { .. }
             | ViewerRequest::EventsSubscribe { .. }
             | ViewerRequest::EventsUnsubscribe { .. }
@@ -841,11 +1025,11 @@ impl ViewerRequest {
             | ViewerRequest::SettingGet { .. }
             | ViewerRequest::PoserInspect { .. }
             | ViewerRequest::FloaterList
+            | ViewerRequest::ScriptPromptList
             | ViewerRequest::ObjectContents { .. }
             | ViewerRequest::InventoryOffers
             | ViewerRequest::TeleportOffers
             | ViewerRequest::ObjectLandImpact { .. }
-            | ViewerRequest::ScriptPromptList
             | ViewerRequest::ViewportCapture { .. }
             | ViewerRequest::InventoryBrowse { .. }
             | ViewerRequest::InventorySearch { .. }
@@ -869,7 +1053,17 @@ impl ViewerRequest {
             | ViewerRequest::FriendsList { .. }
             | ViewerRequest::EnvironmentGet
             | ViewerRequest::VoiceStatus
-            | ViewerRequest::VoiceParticipantsList => false,
+            | ViewerRequest::VoiceParticipantsList
+            | ViewerRequest::Raycast { .. }
+            | ViewerRequest::ObjectInspect { .. }
+            | ViewerRequest::RegionInfo { .. }
+            | ViewerRequest::MapLookup { .. }
+            | ViewerRequest::SearchPeople { .. }
+            | ViewerRequest::SearchPlaces { .. }
+            | ViewerRequest::AvatarProfile { .. }
+            | ViewerRequest::MediaInfo { .. }
+            | ViewerRequest::ImSessionRead { .. }
+            | ViewerRequest::SocialOffersList => false,
 
             ViewerRequest::LiveMeshControl { action, .. } | ViewerRequest::AssetUpload { action, .. } => {
                 !action.eq_ignore_ascii_case("status")
@@ -955,6 +1149,25 @@ impl ViewerRequest {
             | ViewerRequest::TaskItemRemove { .. }
             | ViewerRequest::TaskItemAdd { .. }
             | ViewerRequest::TaskNotecardWrite { .. }
+            | ViewerRequest::ImSessionSend { .. }
+            | ViewerRequest::ImTyping { .. }
+            | ViewerRequest::SocialOfferRespond { .. }
+            | ViewerRequest::TeleportOffer { .. }
+            | ViewerRequest::LandmarkCreate { .. }
+            | ViewerRequest::TeleportLandmark { .. }
+            | ViewerRequest::SetHome
+            | ViewerRequest::TeleportHome
+            | ViewerRequest::PrimDuplicate { .. }
+            | ViewerRequest::PrimSelect { .. }
+            | ViewerRequest::LinksetTransform { .. }
+            | ViewerRequest::BuildTransaction { .. }
+            | ViewerRequest::ScriptReset { .. }
+            | ViewerRequest::ScriptSetRunning { .. }
+            | ViewerRequest::PrimSetGltfMaterial { .. }
+            | ViewerRequest::PrimSetMedia { .. }
+            | ViewerRequest::PrimSetSculpt { .. }
+            | ViewerRequest::InventoryRename { .. }
+            | ViewerRequest::InventoryCopy { .. }
             | ViewerRequest::ViewerShutdown => true,
         }
     }
