@@ -83,11 +83,23 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    /// Off by default on macOS: on an Apple M4 Max (AGXMetalG16X), Apple's
+    /// Metal compiler service crashes on folded scene pipelines (an LLVM
+    /// fatal error in `MCObjectStreamer::emitInstruction`, SIGABRT in
+    /// MTLCompilerService). wgpu reports XPC_ERROR_CONNECTION_INTERRUPTED for
+    /// `opaque`, `opaque 2s`, `mask`, `blend once` and `terrain`, and the
+    /// world goes black. Which sets crash depends on the frame's switches,
+    /// so on the user's settings: leaving out the FEATURES and FOG groups
+    /// ([`more::DEFAULT`]) fixed one set of settings and not another.
+    /// `AURORA_PIPELINE_FOLD=on` (or `1`) still folds there.
+    const DEFAULT: Self = if cfg!(target_os = "macos") { Self::Off } else { Self::On };
+
     fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
             Some("off") => Self::Off,
             Some("alt") => Self::Alternate,
-            _ => Self::On,
+            Some("on" | "1") => Self::On,
+            _ => Self::DEFAULT,
         }
     }
 
@@ -695,8 +707,10 @@ mod tests {
 
     #[test]
     fn the_mode_reads_off_and_the_alternation() {
-        assert_eq!(Mode::parse(None), Mode::On);
+        assert_eq!(Mode::parse(None), Mode::DEFAULT);
+        assert_eq!(Mode::DEFAULT == Mode::Off, cfg!(target_os = "macos"));
         assert_eq!(Mode::parse(Some("1")), Mode::On);
+        assert_eq!(Mode::parse(Some(" on ")), Mode::On);
         assert_eq!(Mode::parse(Some(" off ")), Mode::Off);
         assert_eq!(Mode::parse(Some("alt")), Mode::Alternate);
         let at = |s: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
