@@ -206,6 +206,7 @@ mod app_links;
 mod area_search;
 mod attention;
 mod audio_mute;
+mod auryn_ops;
 mod avatar_render_settings;
 mod bridge;
 mod busy_pause;
@@ -1304,6 +1305,13 @@ pub struct App {
     /// Settings last applied to the engine and the authorized stream URL.
     applied_audio: Option<crate::settings::AudioSettings>,
     stream_url: String,
+    /// The AURYN // OPS overlay (`ui::auryn_ops`) and its chime, made once.
+    auryn_ops: crate::ui::auryn_ops::OpsState,
+    ops_chime_clip: Option<aurora_audio::SoundClip>,
+    /// `AURORA_DEMO_OPS`: the overlay state to show once it has read its files.
+    ops_demo: Option<String>,
+    /// `AURORA_DEMO_OPS=<state>+clean`: the other windows kept closed.
+    ops_demo_clean: bool,
     /// The parcel music's fade between stations (FSFadeAudioStream) and the
     /// fade volume last given to the Music channel.
     music_fade: parcel_music::Fade,
@@ -2724,6 +2732,10 @@ impl App {
             },
             applied_audio: None,
             stream_url: String::new(),
+            auryn_ops: Default::default(),
+            ops_chime_clip: None,
+            ops_demo: std::env::var("AURORA_DEMO_OPS").ok().filter(|s| !s.trim().is_empty()),
+            ops_demo_clean: false,
             music_fade: Default::default(),
             music_fade_gain: 1.0,
             stream_title_said: None,
@@ -20437,6 +20449,7 @@ impl App {
             ),
             &self.ui_images,
         );
+        self.draw_auryn_ops(&ctx);
         self.draw_agent_control(&ctx, &p);
         ui::widgets::set_perceptual_volume(&ctx, self.settings.audio.perceptual_volume);
         let island = self.system_island();

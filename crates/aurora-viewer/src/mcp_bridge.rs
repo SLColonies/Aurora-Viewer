@@ -314,7 +314,7 @@ pub struct McpBridge {
     /// lease's rollback end it rather than leave the view parked.
     camera_free: bool,
     rx: Option<mpsc::Receiver<McpRequestEnvelope>>,
-    server_handle: Option<McpServerHandle>,
+    pub(crate) server_handle: Option<McpServerHandle>,
     init_checked: bool,
     status_snapshot: Option<Arc<std::sync::RwLock<Value>>>,
     last_status_snapshot: Option<Instant>,
@@ -5240,6 +5240,12 @@ impl App {
                         self.mcp_bridge.agent_chat_ui.error = Some(err);
                     }
                 }
+            }
+            Some(crate::ui::agent_control::AgentControlAction::TalkTo(owner)) => {
+                let chat = &mut self.mcp_bridge.agent_chat_ui;
+                chat.target_agent = Some(owner);
+                chat.open = true;
+                chat.focus_input_next_frame = true;
             }
             Some(crate::ui::agent_control::AgentControlAction::ClearChat) => {
                 human_chat.clear();

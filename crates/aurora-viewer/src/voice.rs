@@ -658,6 +658,18 @@ impl Voice {
         Some((status, members))
     }
 
+    /// Our own voice: its level (0..1) and whether we are heard speaking.
+    /// The one detector of our speech: the lip sync and the name tag
+    /// (`levels`, `for_each_level`) and the AURYN // OPS eyepiece read it.
+    /// The level is the local capture's, 0 while the microphone is muted
+    /// (`aurora_voice::VoiceSession::own_level`).
+    pub fn own_activity(&self) -> (f32, bool) {
+        match &self.session {
+            Some((_, link)) if self.connected => own_activity(link.session.own_level()),
+            _ => (0.0, false),
+        }
+    }
+
     /// Voice participants: level (0..1) and speaking, including our local
     /// mic; the neighbouring regions' speakers too.
     pub fn levels(&self, agent_id: Uuid) -> HashMap<Uuid, (f32, bool)> {
@@ -678,8 +690,8 @@ impl Voice {
                     f(p.agent_id, p.level, p.speaking);
                 }
             }
-            let own = link.session.own_level();
-            f(agent_id, own, own > aurora_voice::SPEAKING_AUDIO_LEVEL);
+            let (own, speaking) = own_activity(link.session.own_level());
+            f(agent_id, own, speaking);
         }
     }
 
@@ -895,8 +907,13 @@ fn tag_levels(participants: Vec<aurora_voice::Participant>, agent_id: Uuid, own_
     let mut levels: HashMap<_, _> = participants.into_iter().map(|p| (p.agent_id, (p.level, p.speaking))).collect();
     // Servers need not echo our own join. Local capture is authoritative,
     // as in LLWebRTCVoiceClient::predUpdateOwnVolume (originally LGPL 2.1).
-    levels.insert(agent_id, (own_level, own_level > aurora_voice::SPEAKING_AUDIO_LEVEL));
+    levels.insert(agent_id, own_activity(own_level));
     levels
+}
+
+/// Our level and whether it counts as speech (`Voice::own_activity`).
+fn own_activity(own_level: f32) -> (f32, bool) {
+    (own_level, own_level > aurora_voice::SPEAKING_AUDIO_LEVEL)
 }
 
 /// The avatar's and the camera's global positions voice works from: the ones

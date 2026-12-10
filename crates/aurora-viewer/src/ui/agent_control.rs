@@ -35,6 +35,8 @@ pub struct AgentChatUiState {
     /// so the user can still collapse the drawer without it snapping back open.
     pub auto_opened_for_await: bool,
     pub focus_input_next_frame: bool,
+    /// Agents listed in "To:" before they wrote (the OPS overlay's Auryn).
+    pub pinned_agents: Vec<String>,
 }
 
 pub enum AgentControlAction {
@@ -44,7 +46,12 @@ pub enum AgentControlAction {
     DenyAction(String),
     TakeBack,
     Mode(HumanMode),
-    SendMessage { text: String, target_agent: Option<String> },
+    SendMessage {
+        text: String,
+        target_agent: Option<String>,
+    },
+    /// "Talk to it": the chat addressed to the agent holding the viewer.
+    TalkTo(String),
     ClearChat,
 }
 
@@ -77,7 +84,7 @@ fn consume_exact_key(ui: &egui::Ui, key: egui::Key, expected_mods: egui::Modifie
     })
 }
 
-fn collect_available_agents(view: &ControlView, chat: &HumanChatSnapshot) -> Vec<String> {
+fn collect_available_agents(view: &ControlView, chat: &HumanChatSnapshot, pinned: &[String]) -> Vec<String> {
     let mut agents = Vec::new();
     let mut push = |name: &str| {
         if !name.is_empty() && !agents.iter().any(|existing| existing == name) {
@@ -94,6 +101,9 @@ fn collect_available_agents(view: &ControlView, chat: &HumanChatSnapshot) -> Vec
         push(&q.owner);
     }
     for owner in &chat.known_agents {
+        push(owner);
+    }
+    for owner in pinned {
         push(owner);
     }
     agents
@@ -123,7 +133,7 @@ pub fn show(
         }
     }
 
-    let available_agents = collect_available_agents(view, chat);
+    let available_agents = collect_available_agents(view, chat, &chat_ui.pinned_agents);
     if let Some(chosen) = &chat_ui.target_agent
         && !available_agents.iter().any(|a| a == chosen)
     {
@@ -259,7 +269,7 @@ fn draw_lease_and_approval_section(
     } else if let Some(active) = &view.active {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(WIDTH - BUTTON.x - 12.0);
+                ui.set_width(WIDTH - 2.0 * BUTTON.x - 20.0);
                 ui.label(
                     RichText::new(aurora_i18n::tr!("agent-control-working", agent = active.owner.clone()))
                         .size(13.5)
@@ -275,6 +285,19 @@ fn draw_lease_and_approval_section(
                         .color(p.muted),
                 );
             });
+            if action_button(
+                ui,
+                p,
+                "message-circle-filled",
+                aurora_i18n::tr!("agent-control-talk-to-it"),
+                ActionKind::Flat,
+                BUTTON,
+            )
+            .on_hover_text(aurora_i18n::tr!("agent-control-talk-to-it-hint"))
+            .clicked()
+            {
+                *out = Some(AgentControlAction::TalkTo(active.owner.clone()));
+            }
             if action_button(
                 ui,
                 p,
