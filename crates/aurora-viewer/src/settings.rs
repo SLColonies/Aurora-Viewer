@@ -2662,6 +2662,13 @@ pub struct AurynOpsSettings {
     /// "open in Claude": a URL with `{session_id}`; empty copies the session
     /// id instead.
     pub session_url: String,
+    /// The Welcome Desk's PLAYERS tab (concept C, 11 Dec 2026).
+    pub desk_enabled: bool,
+    /// The Desk's HUD route on the website.
+    pub desk_url: String,
+    /// The file holding its key (made by SLColonies-Web's
+    /// docs/desk-hud-key.sh); `~` is the home folder. Never shown.
+    pub desk_key_file: String,
 }
 
 impl Default for AurynOpsSettings {
@@ -2676,6 +2683,9 @@ impl Default for AurynOpsSettings {
             hotkey: "B".to_owned(),
             agent_name: "Auryn".to_owned(),
             session_url: String::new(),
+            desk_enabled: true,
+            desk_url: "https://slcoloniesroleplay.com/api/desk/hud".to_owned(),
+            desk_key_file: "~/.config/auryn/desk-hud-key".to_owned(),
         }
     }
 }

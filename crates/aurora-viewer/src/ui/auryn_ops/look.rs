@@ -27,6 +27,13 @@ pub const DIM: Color32 = Color32::from_rgb(142, 163, 196);
 /// List text, #cfe0ff.
 pub const LIST: Color32 = Color32::from_rgb(207, 224, 255);
 
+/// The Desk's pills (the CRM concept, 11 Dec 2026): a stage, a quiet
+/// player, a no-show, a support ticket.
+pub const GREEN: Color32 = Color32::from_rgb(70, 214, 120);
+pub const AMBER: Color32 = Color32::from_rgb(255, 176, 64);
+pub const CRIMSON: Color32 = Color32::from_rgb(255, 72, 110);
+pub const VIOLET: Color32 = Color32::from_rgb(178, 120, 255);
+
 /// The chamfer of a panel's top-left and bottom-right corners.
 pub const CHAMFER: f32 = 14.0;
 

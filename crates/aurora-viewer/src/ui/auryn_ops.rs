@@ -20,6 +20,7 @@
 //! a second; the frame only takes what it sends.
 
 pub mod board;
+pub mod desk;
 pub mod look;
 pub mod outbox;
 pub mod signals;
@@ -37,6 +38,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, SystemTime};
 
 const BOARD_W: f32 = 410.0;
+/// The board on its PLAYERS face: a row holds a name, a pill and three buttons.
+const PLAYERS_W: f32 = 520.0;
 const TOAST_W: f32 = 330.0;
 const TOAST_SECONDS: f64 = 7.0;
 const TICKER: Vec2 = Vec2::new(760.0, 28.0);
@@ -59,6 +62,32 @@ pub enum OpsAction {
     TalkTo(String),
     /// "open in Claude".
     OpenSession { session_id: String, title: String },
+    /// "Draft IM" on a Desk player: ask the agent, as Samuel, to draft it.
+    /// He copies the draft and sends it himself.
+    DraftIm { request: String },
+    /// The viewer's own teleport-offer box for this avatar: he sends it.
+    OfferTeleport { avatar_key: String },
+}
+
+/// The board's two faces.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Board,
+    Players,
+}
+
+/// The Welcome Desk's side of the overlay (`desk`).
+#[derive(Default)]
+struct DeskState {
+    client: Option<desk::Client>,
+    feed: Option<desk::Feed>,
+    time: Option<SystemTime>,
+    error: Option<String>,
+    /// The last write's answer, shown under the list for a few seconds.
+    status: Option<(String, bool, f64)>,
+    /// Refs with a write on its way: their buttons wait.
+    pending: HashSet<String>,
 }
 
 enum ToastKind {
@@ -139,6 +168,8 @@ pub struct OpsState {
     pub eyepiece: signals::Eyepiece,
     /// The session whose id was just copied, and when: its row says so.
     copied: Option<(String, f64)>,
+    pub tab: Tab,
+    desk: DeskState,
 }
 
 /// `~` at the start of a path is the home folder.
@@ -214,6 +245,7 @@ impl OpsState {
             self.seen_needs = None;
             self.seen_out = None;
         }
+        self.feed_desk(ctx, cfg);
         let Some(poller) = &self.poller else { return };
         let mut feeds = Vec::new();
         loop {
@@ -245,6 +277,59 @@ impl OpsState {
                     ctx.request_repaint();
                 }
             }
+        }
+    }
+
+    /// Starts, stops or re-points the Desk thread, and takes what it read.
+    fn feed_desk(&mut self, ctx: &egui::Context, cfg: &AurynOpsSettings) {
+        if !cfg.desk_enabled || cfg.desk_url.trim().is_empty() {
+            self.desk.client = None;
+            return;
+        }
+        let url = cfg.desk_url.trim().to_owned();
+        if self.desk.client.as_ref().is_none_or(|c| c.url != url) {
+            let journal = expand_home(&cfg.brain_dir).join("desk").join("journal.jsonl");
+            self.desk.client = Some(desk::spawn(url, expand_home(&cfg.desk_key_file), journal, ctx.clone()));
+        }
+        let now = ctx.input(|i| i.time);
+        let Some(client) = &self.desk.client else { return };
+        let mut msgs = Vec::new();
+        loop {
+            match client.try_recv() {
+                Ok(m) => msgs.push(m),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.desk.client = None;
+                    break;
+                }
+            }
+        }
+        for m in msgs {
+            match m {
+                desk::Msg::Feed(Ok(feed), time) => {
+                    self.desk.error = None;
+                    self.desk.time = Some(time);
+                    self.desk.feed = Some(feed);
+                }
+                desk::Msg::Feed(Err(e), _) => self.desk.error = Some(e),
+                desk::Msg::Wrote { name, action, result } => {
+                    self.desk.pending.clear();
+                    let (line, ok) = match result {
+                        Ok(()) => (desk_done_line(action, &name), true),
+                        Err(e) => (aurora_i18n::tr!("ops-desk-refused", name = name, reason = e).to_owned(), false),
+                    };
+                    self.desk.status = Some((line, ok, now));
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Posts a Desk write for a row; its buttons wait for the answer.
+    fn desk_post(&mut self, post: desk::Post) {
+        if let Some(c) = &self.desk.client {
+            self.desk.pending.insert(post.reference.clone());
+            c.send(post);
         }
     }
 
@@ -348,6 +433,10 @@ impl OpsState {
                 }
             }
             "viewer" => self.open_viewer_at(None, &dir),
+            "players" => {
+                self.open_board(now);
+                self.tab = Tab::Players;
+            }
             other => log::warn!("AURORA_DEMO_OPS: unknown state {other}"),
         }
         true
@@ -769,8 +858,9 @@ fn draw_board(
     // Fades and slides in over 0.3 s, from the badge's place.
     let t = (((now - st.opened_at) / 0.3).min(1.0)) as f32;
     let ease = 1.0 - (1.0 - t).powi(3);
+    let width = if st.tab == Tab::Players { PLAYERS_W } else { BOARD_W };
     let x = if on_right(cfg.corner) {
-        badge.right() - BOARD_W + 20.0 * (1.0 - ease)
+        badge.right() - width + 20.0 * (1.0 - ease)
     } else {
         badge.left() - 20.0 * (1.0 - ease)
     };
@@ -784,13 +874,30 @@ fn draw_board(
     let board = st.board.clone().unwrap_or_default();
     let age = st.board_time.and_then(|t| SystemTime::now().duration_since(t).ok());
     let mut open_viewer = false;
-    panel(ctx, "board", pos2(x, top.max(0.0)), BOARD_W, opacity * ease, |ui| {
+    panel(ctx, "board", pos2(x, top.max(0.0)), width, opacity * ease, |ui| {
         // Top bar.
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 hdr(ui, "AURYN // OPS", CYAN);
-                text(ui, &updated(age, st.board_error.as_deref()), 11.0, DIM);
+                if cfg.desk_enabled {
+                    let players = st.desk.feed.as_ref().map_or(0, |f| f.today.len());
+                    if tab_chip(ui, aurora_i18n::tr!("ops-tab-board"), st.tab == Tab::Board).clicked() {
+                        st.tab = Tab::Board;
+                    }
+                    let label = aurora_i18n::tr!("ops-tab-players", count = players.to_string());
+                    if tab_chip(ui, &label, st.tab == Tab::Players).clicked() {
+                        st.tab = Tab::Players;
+                        if let Some(c) = &st.desk.client {
+                            c.refresh();
+                        }
+                    }
+                } else {
+                    st.tab = Tab::Board;
+                }
+                if st.tab == Tab::Board {
+                    text(ui, &updated(age, st.board_error.as_deref()), 11.0, DIM);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = close_x(ui);
                 });
@@ -798,143 +905,148 @@ fn draw_board(
         });
         rule_below(ui, true);
 
-        // Focus.
-        if let Some(f) = &board.focus {
-            section(ui, |ui| {
-                hdr(ui, aurora_i18n::tr!("ops-focus"), CYAN);
-                ui.add_space(7.0);
-                semibold(ui, &f.project, 17.0, TEXT);
-                if !f.steps.is_empty() {
-                    ui.add_space(9.0);
-                    step_bar(ui, &f.steps, now);
-                }
-                ui.add_space(4.0);
-                if let Some((i, n, label)) = f.current() {
-                    let done: Vec<&str> = f.steps.iter().filter(|s| s.done).map(|s| s.label.as_str()).collect();
-                    let next: Vec<&str> = f.steps.iter().skip(i + 1).filter(|s| !s.done).map(|s| s.label.as_str()).collect();
-                    let mut job = LayoutJob::default();
-                    job.wrap.max_width = ui.available_width();
-                    let family = crate::ui::fonts::semibold(ui.ctx());
-                    let step = aurora_i18n::tr!("ops-step", n = (i + 1).to_string(), of = n.to_string(), label = label.to_owned());
-                    job.append(&step, 0.0, crate::ui::fonts::semibold_format(&family, 12.5, TEXT));
-                    let mut rest = String::new();
-                    if !done.is_empty() {
-                        rest.push(' ');
-                        rest.push_str(&aurora_i18n::tr!("ops-step-done", list = done.join(" · ")));
+        if st.tab == Tab::Players {
+            draw_players(ui, st, now, out);
+            rule_below(ui, false);
+        } else {
+            // Focus.
+            if let Some(f) = &board.focus {
+                section(ui, |ui| {
+                    hdr(ui, aurora_i18n::tr!("ops-focus"), CYAN);
+                    ui.add_space(7.0);
+                    semibold(ui, &f.project, 17.0, TEXT);
+                    if !f.steps.is_empty() {
+                        ui.add_space(9.0);
+                        step_bar(ui, &f.steps, now);
                     }
-                    if !next.is_empty() {
-                        rest.push(' ');
-                        rest.push_str(&aurora_i18n::tr!("ops-step-next", list = next.join(" · ")));
-                    }
-                    job.append(&rest, 0.0, egui::TextFormat::simple(FontId::proportional(12.5), DIM));
-                    ui.add(egui::Label::new(job).selectable(false));
                     ui.add_space(4.0);
+                    if let Some((i, n, label)) = f.current() {
+                        let done: Vec<&str> = f.steps.iter().filter(|s| s.done).map(|s| s.label.as_str()).collect();
+                        let next: Vec<&str> = f.steps.iter().skip(i + 1).filter(|s| !s.done).map(|s| s.label.as_str()).collect();
+                        let mut job = LayoutJob::default();
+                        job.wrap.max_width = ui.available_width();
+                        let family = crate::ui::fonts::semibold(ui.ctx());
+                        let step = aurora_i18n::tr!("ops-step", n = (i + 1).to_string(), of = n.to_string(), label = label.to_owned());
+                        job.append(&step, 0.0, crate::ui::fonts::semibold_format(&family, 12.5, TEXT));
+                        let mut rest = String::new();
+                        if !done.is_empty() {
+                            rest.push(' ');
+                            rest.push_str(&aurora_i18n::tr!("ops-step-done", list = done.join(" · ")));
+                        }
+                        if !next.is_empty() {
+                            rest.push(' ');
+                            rest.push_str(&aurora_i18n::tr!("ops-step-next", list = next.join(" · ")));
+                        }
+                        job.append(&rest, 0.0, egui::TextFormat::simple(FontId::proportional(12.5), DIM));
+                        ui.add(egui::Label::new(job).selectable(false));
+                        ui.add_space(4.0);
+                    }
+                    if !f.where_you_left_off.is_empty() {
+                        text(
+                            ui,
+                            &aurora_i18n::tr!("ops-left-off", text = f.where_you_left_off.clone()),
+                            12.5,
+                            DIM,
+                        );
+                    }
+                });
+                rule_below(ui, false);
+            }
+
+            // Needs you.
+            section(ui, |ui| {
+                hdr(ui, aurora_i18n::tr!("ops-needs-you"), PINK);
+                if board.needs_samuel.is_empty() {
+                    ui.add_space(8.0);
+                    text(ui, aurora_i18n::tr!("ops-needs-none"), 12.5, DIM);
                 }
-                if !f.where_you_left_off.is_empty() {
-                    text(
-                        ui,
-                        &aurora_i18n::tr!("ops-left-off", text = f.where_you_left_off.clone()),
-                        12.5,
-                        DIM,
-                    );
+                for n in board.needs_samuel.iter().take(TOP_NEEDS) {
+                    ui.add_space(8.0);
+                    let copied = st.copied.as_ref().is_some_and(|(id, at)| *id == n.session_id && now - at < 2.5);
+                    need_row(ui, n, copied, now, out);
+                }
+                let more = board.needs_samuel.len().saturating_sub(TOP_NEEDS);
+                if more > 0 {
+                    ui.add_space(8.0);
+                    let label = if st.expand.more {
+                        aurora_i18n::tr!("ops-fewer").to_owned()
+                    } else {
+                        aurora_i18n::tr!("ops-more", count = more.to_string()).to_owned()
+                    };
+                    if link(ui, &label, CYAN, 12.0).clicked() {
+                        st.expand.more = !st.expand.more;
+                    }
+                    if st.expand.more {
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("auryn-ops-more")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for n in board.needs_samuel.iter().skip(TOP_NEEDS) {
+                                    let line = format!("{}: {}", n.title, board::shorten(&n.question, 110));
+                                    if list_row(ui, &line, true).clicked() {
+                                        out.push(OpsAction::AskAbout {
+                                            title: n.title.clone(),
+                                            question: n.question.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                    }
+                }
+            });
+            rule_below(ui, false);
+
+            // Counts.
+            section(ui, |ui| {
+                let running = board.bucket("running");
+                let waiting = board.bucket("waiting");
+                let shipped = board.bucket("shipped");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let w = (ui.available_width() - 20.0) / 3.0;
+                    if count_box(ui, w, running.len(), aurora_i18n::tr!("ops-running"), st.expand.running).clicked() {
+                        st.expand.running = !st.expand.running;
+                    }
+                    if count_box(ui, w, waiting.len(), aurora_i18n::tr!("ops-waiting"), st.expand.waiting).clicked() {
+                        st.expand.waiting = !st.expand.waiting;
+                    }
+                    if count_box(ui, w, shipped.len(), aurora_i18n::tr!("ops-shipped"), st.expand.shipped).clicked() {
+                        st.expand.shipped = !st.expand.shipped;
+                    }
+                });
+                for (on, items) in [
+                    (st.expand.running, &running),
+                    (st.expand.waiting, &waiting),
+                    (st.expand.shipped, &shipped),
+                ] {
+                    if !on {
+                        continue;
+                    }
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("auryn-ops-list", items.as_ptr() as usize))
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for item in items.iter() {
+                                let detail = item
+                                    .next_step
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .or(item.waiting_on.as_deref().filter(|w| !w.is_empty() && *w != "none"))
+                                    .unwrap_or(item.state.as_str());
+                                let line = if detail.is_empty() {
+                                    item.title.clone()
+                                } else {
+                                    format!("{} · {detail}", item.title)
+                                };
+                                list_row(ui, &board::shorten(&line, 120), false);
+                            }
+                        });
                 }
             });
             rule_below(ui, false);
         }
-
-        // Needs you.
-        section(ui, |ui| {
-            hdr(ui, aurora_i18n::tr!("ops-needs-you"), PINK);
-            if board.needs_samuel.is_empty() {
-                ui.add_space(8.0);
-                text(ui, aurora_i18n::tr!("ops-needs-none"), 12.5, DIM);
-            }
-            for n in board.needs_samuel.iter().take(TOP_NEEDS) {
-                ui.add_space(8.0);
-                let copied = st.copied.as_ref().is_some_and(|(id, at)| *id == n.session_id && now - at < 2.5);
-                need_row(ui, n, copied, now, out);
-            }
-            let more = board.needs_samuel.len().saturating_sub(TOP_NEEDS);
-            if more > 0 {
-                ui.add_space(8.0);
-                let label = if st.expand.more {
-                    aurora_i18n::tr!("ops-fewer").to_owned()
-                } else {
-                    aurora_i18n::tr!("ops-more", count = more.to_string()).to_owned()
-                };
-                if link(ui, &label, CYAN, 12.0).clicked() {
-                    st.expand.more = !st.expand.more;
-                }
-                if st.expand.more {
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("auryn-ops-more")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            for n in board.needs_samuel.iter().skip(TOP_NEEDS) {
-                                let line = format!("{}: {}", n.title, board::shorten(&n.question, 110));
-                                if list_row(ui, &line, true).clicked() {
-                                    out.push(OpsAction::AskAbout {
-                                        title: n.title.clone(),
-                                        question: n.question.clone(),
-                                    });
-                                }
-                            }
-                        });
-                }
-            }
-        });
-        rule_below(ui, false);
-
-        // Counts.
-        section(ui, |ui| {
-            let running = board.bucket("running");
-            let waiting = board.bucket("waiting");
-            let shipped = board.bucket("shipped");
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let w = (ui.available_width() - 20.0) / 3.0;
-                if count_box(ui, w, running.len(), aurora_i18n::tr!("ops-running"), st.expand.running).clicked() {
-                    st.expand.running = !st.expand.running;
-                }
-                if count_box(ui, w, waiting.len(), aurora_i18n::tr!("ops-waiting"), st.expand.waiting).clicked() {
-                    st.expand.waiting = !st.expand.waiting;
-                }
-                if count_box(ui, w, shipped.len(), aurora_i18n::tr!("ops-shipped"), st.expand.shipped).clicked() {
-                    st.expand.shipped = !st.expand.shipped;
-                }
-            });
-            for (on, items) in [
-                (st.expand.running, &running),
-                (st.expand.waiting, &waiting),
-                (st.expand.shipped, &shipped),
-            ] {
-                if !on {
-                    continue;
-                }
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(("auryn-ops-list", items.as_ptr() as usize))
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        for item in items.iter() {
-                            let detail = item
-                                .next_step
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .or(item.waiting_on.as_deref().filter(|w| !w.is_empty() && *w != "none"))
-                                .unwrap_or(item.state.as_str());
-                            let line = if detail.is_empty() {
-                                item.title.clone()
-                            } else {
-                                format!("{} · {detail}", item.title)
-                            };
-                            list_row(ui, &board::shorten(&line, 120), false);
-                        }
-                    });
-            }
-        });
-        rule_below(ui, false);
 
         // Buttons.
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
@@ -968,6 +1080,228 @@ fn draw_board(
     if close {
         st.board_open = false;
     }
+}
+
+/// What a write did, in a line under the list.
+fn desk_done_line(action: &str, name: &str) -> String {
+    let name = name.to_owned();
+    match action {
+        "done" => aurora_i18n::tr!("ops-desk-did-done", name = name),
+        "snooze" => aurora_i18n::tr!("ops-desk-did-snooze", name = name),
+        _ => aurora_i18n::tr!("ops-desk-did", name = name),
+    }
+    .to_owned()
+}
+
+/// BOARD | PLAYERS in the top bar.
+fn tab_chip(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
+    let color = if on { CYAN } else { DIM };
+    let galley = ui.painter().layout_job(hdr_job(label, color, ui.ctx(), 11.0));
+    let size = galley.size() + vec2(8.0, 8.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    if on {
+        ui.painter()
+            .hline(rect.left() + 3.0..=rect.right() - 3.0, rect.bottom(), Stroke::new(1.5, CYAN));
+    } else if resp.hovered() {
+        ui.painter().hline(
+            rect.left() + 3.0..=rect.right() - 3.0,
+            rect.bottom(),
+            Stroke::new(1.0, alpha(CYAN, 0.4)),
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The pill's words and colour (the concept: NEW cyan, NO-SHOW crimson,
+/// QUIET amber, TICKET violet, a stage green).
+fn pill_look(p: &desk::Pill) -> (String, Color32) {
+    match p {
+        desk::Pill::Ticket => (aurora_i18n::tr!("ops-pill-ticket").to_owned(), look::VIOLET),
+        desk::Pill::Overdue => (aurora_i18n::tr!("ops-pill-overdue").to_owned(), PINK),
+        desk::Pill::NoShow => (aurora_i18n::tr!("ops-pill-no-show").to_owned(), look::CRIMSON),
+        desk::Pill::Quiet(d) => (aurora_i18n::tr!("ops-pill-quiet", days = d.to_string()).to_owned(), look::AMBER),
+        desk::Pill::New => (aurora_i18n::tr!("ops-pill-new").to_owned(), CYAN),
+        desk::Pill::Stage(s) => (s.to_uppercase(), look::GREEN),
+    }
+}
+
+fn pill_chip(ui: &mut egui::Ui, label: &str, color: Color32) {
+    let g = ui.painter().layout_job(hdr_job(label, color, ui.ctx(), 10.0));
+    let (rect, _) = ui.allocate_exact_size(g.size() + vec2(14.0, 8.0), Sense::hover());
+    ui.painter().rect_filled(rect, 3.0, alpha(color, 0.16));
+    ui.painter()
+        .rect_stroke(rect, 3.0, Stroke::new(1.0, alpha(color, 0.7)), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, color);
+}
+
+/// PLAYERS · TODAY: the Welcome Desk's Today list, as the website ranks it.
+fn draw_players(ui: &mut egui::Ui, st: &mut OpsState, now: f64, out: &mut Vec<OpsAction>) {
+    let mut posts: Vec<desk::Post> = Vec::new();
+    section(ui, |ui| {
+        let feed = st.desk.feed.clone();
+        let count = feed.as_ref().map_or(0, |f| f.today.len());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            hdr(ui, &aurora_i18n::tr!("ops-players-today", count = count.to_string()), PINK);
+            let age = st.desk.time.and_then(|t| SystemTime::now().duration_since(t).ok());
+            let when = match &st.desk.error {
+                Some(_) if feed.is_some() => aurora_i18n::tr!("ops-desk-stale").to_owned(),
+                _ => updated(age, None),
+            };
+            text(ui, &when, 11.0, DIM);
+        });
+        if let Some(e) = &st.desk.error {
+            ui.add_space(6.0);
+            text(ui, &aurora_i18n::tr!("ops-desk-error", reason = e.clone()), 12.0, PINK_SOFT);
+        }
+        let Some(feed) = feed else {
+            if st.desk.error.is_none() {
+                ui.add_space(8.0);
+                text(ui, aurora_i18n::tr!("ops-desk-reading"), 12.5, DIM);
+            }
+            return;
+        };
+        if !feed.reached_game {
+            ui.add_space(6.0);
+            text(ui, aurora_i18n::tr!("ops-desk-no-game"), 11.5, DIM);
+        }
+        if feed.today.is_empty() {
+            ui.add_space(8.0);
+            text(ui, aurora_i18n::tr!("ops-desk-none"), 12.5, DIM);
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("auryn-ops-players")
+            .max_height(430.0)
+            .show(ui, |ui| {
+                for item in &feed.today {
+                    let busy = st.desk.pending.contains(&item.reference);
+                    player_row(ui, item, busy, &mut posts, out);
+                }
+            });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            paint_flower(ui);
+            text(ui, aurora_i18n::tr!("ops-players-sorted"), 11.5, DIM);
+        });
+        if let Some((line, ok, at)) = &st.desk.status
+            && now - at < 6.0
+        {
+            ui.add_space(6.0);
+            text(ui, line, 12.0, if *ok { CYAN } else { PINK_SOFT });
+        }
+    });
+    for p in posts {
+        st.desk_post(p);
+    }
+}
+
+/// A small pink mark before the footer, the concept's blossom.
+fn paint_flower(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
+    let c = r.center();
+    for k in 0..5 {
+        let a = k as f32 * std::f32::consts::TAU / 5.0 - std::f32::consts::FRAC_PI_2;
+        ui.painter().circle_filled(c + vec2(a.cos(), a.sin()) * 3.2, 2.4, alpha(PINK, 0.85));
+    }
+    ui.painter().circle_filled(c, 1.6, look::PINK_SOFT);
+}
+
+fn player_row(ui: &mut egui::Ui, item: &desk::Item, busy: bool, posts: &mut Vec<desk::Post>, out: &mut Vec<OpsAction>) {
+    let width = ui.available_width();
+    let top = ui.cursor().top();
+    look::rule(ui.painter(), ui.min_rect().left(), ui.min_rect().left() + width, top, false);
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let buttons = 3.0 * 32.0;
+        let (label, color) = pill_look(&desk::pill(item));
+        let pill_w = ui.painter().layout_job(hdr_job(&label, color, ui.ctx(), 10.0)).size().x + 14.0;
+        let left_w = (width - buttons - pill_w - 24.0).max(120.0);
+        ui.allocate_ui_with_layout(vec2(left_w, 36.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(left_w);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                semibold(ui, &board::shorten(&item.name, 32), 14.5, TEXT);
+                if item.here {
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.5, look::GREEN);
+                }
+            });
+            let mut job = LayoutJob::simple(desk::sub_line(item), FontId::proportional(11.5), DIM, left_w);
+            job.wrap.max_rows = 2;
+            job.wrap.overflow_character = Some('…');
+            ui.add(egui::Label::new(job).selectable(false));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let check_tip = if item.next_action.is_some() {
+                aurora_i18n::tr!("ops-player-done-tip")
+            } else {
+                aurora_i18n::tr!("ops-player-snooze-tip")
+            };
+            let check = icon_chip(ui, if busy { "clock" } else { "check" }, check_tip);
+            if check.clicked() && !busy {
+                posts.push(if item.next_action.is_some() {
+                    desk::Post::new("done", item)
+                } else {
+                    desk::Post::new("snooze", item).with("until", day_after(1))
+                });
+            }
+            check.context_menu(|ui| {
+                if item.next_action.is_some() && ui.button(aurora_i18n::tr!("ops-player-done")).clicked() {
+                    posts.push(desk::Post::new("done", item));
+                    ui.close();
+                }
+                for (days, label) in [
+                    (1, aurora_i18n::tr!("ops-snooze-1")),
+                    (3, aurora_i18n::tr!("ops-snooze-3")),
+                    (7, aurora_i18n::tr!("ops-snooze-7")),
+                ] {
+                    if ui.button(label).clicked() {
+                        posts.push(desk::Post::new("snooze", item).with("until", day_after(days)));
+                        ui.close();
+                    }
+                }
+            });
+            if icon_chip(ui, "message-circle-filled", aurora_i18n::tr!("ops-player-draft-tip")).clicked() {
+                let why = item.reasons.first().map_or("", |r| r.text.as_str());
+                out.push(OpsAction::DraftIm {
+                    request: desk::draft_request(&item.name, &item.stage_label, why, item.next_action.as_deref()),
+                });
+            }
+            let tp = ui.add_enabled_ui(item.avatar_key.is_some(), |ui| {
+                icon_chip(ui, "map-pin-filled", aurora_i18n::tr!("ops-player-teleport-tip"))
+            });
+            if tp.inner.clicked()
+                && let Some(k) = &item.avatar_key
+            {
+                out.push(OpsAction::OfferTeleport { avatar_key: k.clone() });
+            }
+            pill_chip(ui, &label, color);
+        });
+    });
+    ui.add_space(8.0);
+}
+
+/// The UTC day `n` days from today, as the Desk writes days.
+fn day_after(n: u64) -> String {
+    let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()) + n * 86_400;
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn updated(age: Option<Duration>, error: Option<&str>) -> String {
