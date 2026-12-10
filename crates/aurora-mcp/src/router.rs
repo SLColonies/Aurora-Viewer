@@ -8645,7 +8645,7 @@ mod tests {
     #[test]
     fn every_tool_annotation_matches_requires_lease_and_dry_run_support() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 164);
+        assert_eq!(defs.len(), 177);
         for def in &defs {
             let ann = def
                 .annotations
