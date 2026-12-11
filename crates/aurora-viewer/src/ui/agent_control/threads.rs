@@ -54,7 +54,10 @@ impl Threads {
     /// The threads with one open.
     #[cfg(test)]
     pub fn opened(topic: &str) -> Self {
-        Self { open: Some(topic.to_owned()), ..Default::default() }
+        Self {
+            open: Some(topic.to_owned()),
+            ..Default::default()
+        }
     }
 
     /// Counts what is unread, then marks as seen what the window shows when
