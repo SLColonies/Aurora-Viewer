@@ -618,6 +618,62 @@ mod tests {
         }
     }
 
+    /// The OPS look (Samuel, 11 Dec): it sits where he left it at the size
+    /// he gave it, the board's "[re: <title>] " draft goes out with what he
+    /// types after it, and Enter still sends.
+    #[test]
+    fn the_ops_chat_keeps_its_place_and_sends_the_re_draft() {
+        let ctx = egui::Context::default();
+        let p = Theme::default().palette();
+        let view = idle_view();
+        let chat = empty_chat();
+        let mut ui_state = AgentChatUiState {
+            open: true,
+            ops_look: true,
+            ops_rect: Some(egui::Rect::from_min_size(egui::pos2(120.0, 90.0), egui::vec2(520.0, 380.0))),
+            draft: "[re: Lantern Bed] ".into(),
+            focus_input_next_frame: true,
+            ..Default::default()
+        };
+        let _ = run_frame(&ctx, &p, vec![], &view, &chat, &mut ui_state);
+        let _ = run_frame(&ctx, &p, vec![egui::Event::Text("is it done?".into())], &view, &chat, &mut ui_state);
+        let area = ctx.memory(|m| m.area_rect(egui::Id::unique("agent_chat_ops"))).expect("drawn");
+        assert_eq!((area.min, area.size()), (egui::pos2(120.0, 90.0), egui::vec2(520.0, 380.0)));
+        assert_eq!(ui_state.draft, "[re: Lantern Bed] is it done?");
+        let act = run_frame(
+            &ctx,
+            &p,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &view,
+            &chat,
+            &mut ui_state,
+        );
+        assert!(
+            matches!(act, Some(AgentControlAction::SendMessage { ref text, .. }) if text == "[re: Lantern Bed] is it done?"),
+            "{:?}",
+            act.is_some()
+        );
+        assert!(ui_state.draft.is_empty());
+        assert!(!ui_state.ops_rect_changed, "nothing moved it");
+    }
+
+    /// A place off the screen (a smaller display since) comes back on it.
+    #[test]
+    fn the_ops_chat_comes_back_on_screen() {
+        let ctx = egui::Context::default();
+        let p = Theme::default().palette();
+        let mut ui_state = AgentChatUiState {
+            open: true,
+            ops_look: true,
+            ops_rect: Some(egui::Rect::from_min_size(egui::pos2(3000.0, 2000.0), egui::vec2(2000.0, 300.0))),
+            ..Default::default()
+        };
+        let _ = run_frame(&ctx, &p, vec![], &idle_view(), &empty_chat(), &mut ui_state);
+        let area = ctx.memory(|m| m.area_rect(egui::Id::unique("agent_chat_ops"))).expect("drawn");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+        assert!(screen.contains_rect(area), "{area:?}");
+    }
+
     #[test]
     fn awaiting_reply_auto_opens_drawer_and_claims_keyboard_for_submit() {
         let ctx = egui::Context::default();
