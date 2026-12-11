@@ -17039,6 +17039,7 @@ agent-chat-title = Agent chat
 agent-chat-placeholder = Ask or instruct the agent… (Shift+Enter for new line)
 agent-chat-send = Send
 agent-chat-clear = Clear
+agent-chat-close = Close (the conversation stays)
 agent-chat-you = You
 agent-chat-waiting = { $agent } is waiting for your reply
 agent-chat-waiting-generic = Agent is waiting for your reply

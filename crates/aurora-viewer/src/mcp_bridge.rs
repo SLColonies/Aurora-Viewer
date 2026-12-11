@@ -5182,6 +5182,17 @@ impl App {
             // Keep countdowns and incoming agent replies responsive even while unfocused.
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
+        // The OPS look while the overlay is on, at the place Samuel left it.
+        {
+            let ops = &self.settings.auryn_ops;
+            let chat_ui = &mut self.mcp_bridge.agent_chat_ui;
+            chat_ui.ops_look = ops.enabled;
+            if chat_ui.ops_rect.is_none() {
+                chat_ui.ops_rect = ops
+                    .chat_rect
+                    .map(|[x, y, w, h]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+            }
+        }
         let action = crate::ui::agent_control::show(
             ctx,
             p,
@@ -5190,6 +5201,12 @@ impl App {
             &chat_snapshot,
             &mut self.mcp_bridge.agent_chat_ui,
         );
+        if std::mem::take(&mut self.mcp_bridge.agent_chat_ui.ops_rect_changed)
+            && let Some(r) = self.mcp_bridge.agent_chat_ui.ops_rect
+        {
+            self.settings.auryn_ops.chat_rect = Some([r.left(), r.top(), r.width(), r.height()]);
+            self.settings.save();
+        }
         if self.mcp_bridge.agent_chat_ui.open != chat_open {
             ctx.request_repaint();
         }

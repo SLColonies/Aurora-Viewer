@@ -647,7 +647,7 @@ impl OpsState {
 
 // ---------------------------------------------------------------- text
 
-fn hdr_job(text: &str, color: Color32, ctx: &egui::Context, size: f32) -> LayoutJob {
+pub(crate) fn hdr_job(text: &str, color: Color32, ctx: &egui::Context, size: f32) -> LayoutJob {
     let family = crate::ui::fonts::semibold(ctx);
     let mut format = crate::ui::fonts::semibold_format(&family, size, color);
     format.extra_letter_spacing = size * 0.14;
@@ -1064,7 +1064,7 @@ const BAR_H: f32 = 44.0;
 const FOOT_H: f32 = 48.0;
 
 /// `r` sized between `min` and the work area, and moved inside it.
-fn fit_rect(r: Rect, work: Rect, min: Vec2) -> Rect {
+pub(crate) fn fit_rect(r: Rect, work: Rect, min: Vec2) -> Rect {
     let size = vec2(
         r.width().clamp(min.x.min(work.width()), work.width().max(min.x.min(work.width()))),
         r.height()

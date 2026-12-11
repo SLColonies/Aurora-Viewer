@@ -17045,6 +17045,7 @@ agent-chat-title = Discussion agent
 agent-chat-placeholder = Poser une question ou donner une consigne… (Maj+Entrée pour nouvelle ligne)
 agent-chat-send = Envoyer
 agent-chat-clear = Effacer
+agent-chat-close = Fermer (la conversation reste)
 agent-chat-you = Vous
 agent-chat-waiting = { $agent } attend votre réponse
 agent-chat-waiting-generic = L’agent attend votre réponse

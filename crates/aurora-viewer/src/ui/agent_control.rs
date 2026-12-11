@@ -11,6 +11,8 @@
 //! posts a reply or question). Chat, IMs and everything else keep working
 //! beneath it.
 
+mod ops;
+
 use super::widgets::{self, ActionKind, CountSize, NoticeKind, UnreadCount, action_button};
 use crate::theme::Palette;
 use aurora_mcp::{ChatAuthor, ControlView, HumanChatSnapshot, HumanMode, MAX_HUMAN_CHAT_MESSAGE_BYTES, PendingApprovalView};
@@ -37,6 +39,14 @@ pub struct AgentChatUiState {
     pub focus_input_next_frame: bool,
     /// Agents listed in "To:" before they wrote (the OPS overlay's Auryn).
     pub pinned_agents: Vec<String>,
+    /// The AURYN // OPS look (`ops`): set by the app while the overlay is on.
+    pub ops_look: bool,
+    /// Where the OPS chat is and how big; the app loads it from the settings
+    /// and saves it when `ops_rect_changed` says Samuel moved or sized it.
+    pub ops_rect: Option<egui::Rect>,
+    pub ops_rect_changed: bool,
+    /// Its place while it is being moved or sized.
+    ops_drag: Option<egui::Rect>,
 }
 
 pub enum AgentControlAction {
@@ -145,6 +155,10 @@ pub fn show(
         && view.queue.is_empty()
         && view.mode != HumanMode::Hold
         && pending_approval.is_none();
+
+    if chat_ui.ops_look && chat_ui.open {
+        return ops::show(ctx, p, view, pending_approval, chat, chat_ui, &available_agents, quiet);
+    }
 
     let mut out = None;
     let toggle_hint = aurora_i18n::tr!("agent-chat-toggle-hint", shortcut = TOGGLE_SHORTCUT_LABEL);
@@ -524,21 +538,26 @@ fn draw_agent_chat_section(
     });
 
     if submit {
-        let trimmed = chat_ui.draft.trim();
-        if trimmed.len() > MAX_HUMAN_CHAT_MESSAGE_BYTES {
-            chat_ui.error = Some(aurora_i18n::tr!("agent-chat-too-long", max = MAX_HUMAN_CHAT_MESSAGE_BYTES.to_string()).to_owned());
-        } else if !trimmed.is_empty() {
-            let text = trimmed.to_owned();
-            let target_agent = chat_ui.target_agent.clone();
-            chat_ui.draft.clear();
-            chat_ui.error = None;
-            *out = Some(AgentControlAction::SendMessage { text, target_agent });
-        }
+        self::submit(chat_ui, out);
     }
 
     if let Some(err) = &chat_ui.error {
         ui.add_space(4.0);
         ui.label(RichText::new(err).size(11.5).color(p.danger));
+    }
+}
+
+/// Sends the draft (trimmed) to the chosen agent, or says it is too long.
+fn submit(chat_ui: &mut AgentChatUiState, out: &mut Option<AgentControlAction>) {
+    let trimmed = chat_ui.draft.trim();
+    if trimmed.len() > MAX_HUMAN_CHAT_MESSAGE_BYTES {
+        chat_ui.error = Some(aurora_i18n::tr!("agent-chat-too-long", max = MAX_HUMAN_CHAT_MESSAGE_BYTES.to_string()).to_owned());
+    } else if !trimmed.is_empty() {
+        let text = trimmed.to_owned();
+        let target_agent = chat_ui.target_agent.clone();
+        chat_ui.draft.clear();
+        chat_ui.error = None;
+        *out = Some(AgentControlAction::SendMessage { text, target_agent });
     }
 }
 

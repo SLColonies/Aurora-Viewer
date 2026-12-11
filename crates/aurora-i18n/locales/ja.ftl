@@ -16833,6 +16833,7 @@ agent-chat-title = エージェントチャット
 agent-chat-placeholder = エージェントへの質問や指示を入力…（Shift+Enter で改行）
 agent-chat-send = 送信
 agent-chat-clear = クリア
+agent-chat-close = 閉じる（会話は残ります）
 agent-chat-you = あなた
 agent-chat-waiting = { $agent } が返信を待っています
 agent-chat-waiting-generic = エージェントが返信を待っています
