@@ -11,6 +11,9 @@
 //! posts a reply or question). Chat, IMs and everything else keep working
 //! beneath it.
 
+mod ops;
+pub mod threads;
+
 use super::widgets::{self, ActionKind, CountSize, NoticeKind, UnreadCount, action_button};
 use crate::theme::Palette;
 use aurora_mcp::{ChatAuthor, ControlView, HumanChatSnapshot, HumanMode, MAX_HUMAN_CHAT_MESSAGE_BYTES, PendingApprovalView};
@@ -37,6 +40,16 @@ pub struct AgentChatUiState {
     pub focus_input_next_frame: bool,
     /// Agents listed in "To:" before they wrote (the OPS overlay's Auryn).
     pub pinned_agents: Vec<String>,
+    /// The AURYN // OPS look (`ops`): set by the app while the overlay is on.
+    pub ops_look: bool,
+    /// Where the OPS chat is and how big; the app loads it from the settings
+    /// and saves it when `ops_rect_changed` says Samuel moved or sized it.
+    pub ops_rect: Option<egui::Rect>,
+    pub ops_rect_changed: bool,
+    /// Its place while it is being moved or sized.
+    ops_drag: Option<egui::Rect>,
+    /// The OPS chat's threads by topic (`threads`).
+    pub threads: threads::Threads,
 }
 
 pub enum AgentControlAction {
@@ -145,6 +158,10 @@ pub fn show(
         && view.queue.is_empty()
         && view.mode != HumanMode::Hold
         && pending_approval.is_none();
+
+    if chat_ui.ops_look && chat_ui.open {
+        return ops::show(ctx, p, view, pending_approval, chat, chat_ui, &available_agents, quiet);
+    }
 
     let mut out = None;
     let toggle_hint = aurora_i18n::tr!("agent-chat-toggle-hint", shortcut = TOGGLE_SHORTCUT_LABEL);
@@ -524,21 +541,32 @@ fn draw_agent_chat_section(
     });
 
     if submit {
-        let trimmed = chat_ui.draft.trim();
-        if trimmed.len() > MAX_HUMAN_CHAT_MESSAGE_BYTES {
-            chat_ui.error = Some(aurora_i18n::tr!("agent-chat-too-long", max = MAX_HUMAN_CHAT_MESSAGE_BYTES.to_string()).to_owned());
-        } else if !trimmed.is_empty() {
-            let text = trimmed.to_owned();
-            let target_agent = chat_ui.target_agent.clone();
-            chat_ui.draft.clear();
-            chat_ui.error = None;
-            *out = Some(AgentControlAction::SendMessage { text, target_agent });
-        }
+        self::submit(chat_ui, out);
     }
 
     if let Some(err) = &chat_ui.error {
         ui.add_space(4.0);
         ui.label(RichText::new(err).size(11.5).color(p.danger));
+    }
+}
+
+/// Sends the draft (trimmed) to the chosen agent, or says it is too long.
+fn submit(chat_ui: &mut AgentChatUiState, out: &mut Option<AgentControlAction>) {
+    let trimmed = chat_ui.draft.trim();
+    // In a thread, his words go out with its tag (he never types it).
+    let thread = if chat_ui.ops_look { chat_ui.threads.open.as_deref() } else { None };
+    let outgoing = threads::outgoing(thread, trimmed);
+    if trimmed.is_empty() {
+        return;
+    }
+    if outgoing.len() > MAX_HUMAN_CHAT_MESSAGE_BYTES {
+        chat_ui.error = Some(aurora_i18n::tr!("agent-chat-too-long", max = MAX_HUMAN_CHAT_MESSAGE_BYTES.to_string()).to_owned());
+    } else {
+        let text = outgoing;
+        let target_agent = chat_ui.target_agent.clone();
+        chat_ui.draft.clear();
+        chat_ui.error = None;
+        *out = Some(AgentControlAction::SendMessage { text, target_agent });
     }
 }
 
@@ -597,6 +625,62 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    /// The OPS look (Samuel, 11 Dec): it sits where he left it at the size
+    /// he gave it; opened on a card's thread, what he types goes out with
+    /// that card's "[re: <title>] " tag; Enter still sends.
+    #[test]
+    fn the_ops_chat_keeps_its_place_and_sends_the_re_draft() {
+        let ctx = egui::Context::default();
+        let p = Theme::default().palette();
+        let view = idle_view();
+        let chat = empty_chat();
+        let mut ui_state = AgentChatUiState {
+            open: true,
+            ops_look: true,
+            ops_rect: Some(egui::Rect::from_min_size(egui::pos2(120.0, 90.0), egui::vec2(520.0, 380.0))),
+            threads: threads::Threads::opened("Lantern Bed"),
+            focus_input_next_frame: true,
+            ..Default::default()
+        };
+        let _ = run_frame(&ctx, &p, vec![], &view, &chat, &mut ui_state);
+        let _ = run_frame(&ctx, &p, vec![egui::Event::Text("is it done?".into())], &view, &chat, &mut ui_state);
+        let area = ctx.memory(|m| m.area_rect(egui::Id::unique("agent_chat_ops"))).expect("drawn");
+        assert_eq!((area.min, area.size()), (egui::pos2(120.0, 90.0), egui::vec2(520.0, 380.0)));
+        assert_eq!(ui_state.draft, "is it done?", "he never types the tag");
+        let act = run_frame(
+            &ctx,
+            &p,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &view,
+            &chat,
+            &mut ui_state,
+        );
+        assert!(
+            matches!(act, Some(AgentControlAction::SendMessage { ref text, .. }) if text == "[re: Lantern Bed] is it done?"),
+            "{:?}",
+            act.is_some()
+        );
+        assert!(ui_state.draft.is_empty());
+        assert!(!ui_state.ops_rect_changed, "nothing moved it");
+    }
+
+    /// A place off the screen (a smaller display since) comes back on it.
+    #[test]
+    fn the_ops_chat_comes_back_on_screen() {
+        let ctx = egui::Context::default();
+        let p = Theme::default().palette();
+        let mut ui_state = AgentChatUiState {
+            open: true,
+            ops_look: true,
+            ops_rect: Some(egui::Rect::from_min_size(egui::pos2(3000.0, 2000.0), egui::vec2(2000.0, 300.0))),
+            ..Default::default()
+        };
+        let _ = run_frame(&ctx, &p, vec![], &idle_view(), &empty_chat(), &mut ui_state);
+        let area = ctx.memory(|m| m.area_rect(egui::Id::unique("agent_chat_ops"))).expect("drawn");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+        assert!(screen.contains_rect(area), "{area:?}");
     }
 
     #[test]

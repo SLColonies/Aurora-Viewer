@@ -396,7 +396,7 @@ impl Client {
     }
 }
 
-fn read_key(path: &Path) -> Result<String, String> {
+pub(super) fn read_key(path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
         Ok(k) if !k.trim().is_empty() => Ok(k.trim().to_owned()),
         Ok(_) => Err("the Desk key file is empty".into()),

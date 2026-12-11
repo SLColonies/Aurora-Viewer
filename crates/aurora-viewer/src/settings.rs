@@ -2677,6 +2677,8 @@ pub struct AurynOpsSettings {
     /// the badge. The PLAYERS tab keeps its own.
     pub board_rect: Option<[f32; 4]>,
     pub players_rect: Option<[f32; 4]>,
+    /// Where the Agent Chat is in the OPS look, and how big (x, y, w, h).
+    pub chat_rect: Option<[f32; 4]>,
 }
 
 impl Default for AurynOpsSettings {
@@ -2698,6 +2700,7 @@ impl Default for AurynOpsSettings {
             desk_radar_m: 25.0,
             board_rect: None,
             players_rect: None,
+            chat_rect: None,
         }
     }
 }

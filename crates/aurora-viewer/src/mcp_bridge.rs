@@ -5164,7 +5164,9 @@ impl App {
         };
         let pending_approval = if pending_hint { approvals.next_pending() } else { None };
         let chat_open = self.mcp_bridge.agent_chat_ui.open;
-        let chat_snapshot = if chat_open || human_chat.has_ui_attention() {
+        // The OPS threads keep reading while a card still has a dot.
+        let threads_unread = self.settings.auryn_ops.enabled && self.mcp_bridge.agent_chat_ui.threads.unread_total() > 0;
+        let chat_snapshot = if chat_open || threads_unread || human_chat.has_ui_attention() {
             human_chat.snapshot_for_ui()
         } else {
             aurora_mcp::HumanChatSnapshot {
@@ -5175,12 +5177,26 @@ impl App {
                 known_agents: Vec::new(),
             }
         };
+        if self.settings.auryn_ops.enabled && (chat_open || threads_unread || human_chat.has_ui_attention()) {
+            self.mcp_bridge.agent_chat_ui.threads.update(&chat_snapshot, chat_open);
+        }
         if chat_open && chat_snapshot.unread_for_human > 0 {
             human_chat.mark_seen_by_human();
         }
         if view.active.is_some() || view.asking.is_some() || pending_approval.is_some() || chat_snapshot.awaiting_reply || chat_open {
             // Keep countdowns and incoming agent replies responsive even while unfocused.
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        // The OPS look while the overlay is on, at the place Samuel left it.
+        {
+            let ops = &self.settings.auryn_ops;
+            let chat_ui = &mut self.mcp_bridge.agent_chat_ui;
+            chat_ui.ops_look = ops.enabled;
+            if chat_ui.ops_rect.is_none() {
+                chat_ui.ops_rect = ops
+                    .chat_rect
+                    .map(|[x, y, w, h]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+            }
         }
         let action = crate::ui::agent_control::show(
             ctx,
@@ -5190,6 +5206,12 @@ impl App {
             &chat_snapshot,
             &mut self.mcp_bridge.agent_chat_ui,
         );
+        if std::mem::take(&mut self.mcp_bridge.agent_chat_ui.ops_rect_changed)
+            && let Some(r) = self.mcp_bridge.agent_chat_ui.ops_rect
+        {
+            self.settings.auryn_ops.chat_rect = Some([r.left(), r.top(), r.width(), r.height()]);
+            self.settings.save();
+        }
         if self.mcp_bridge.agent_chat_ui.open != chat_open {
             ctx.request_repaint();
         }
