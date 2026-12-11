@@ -2572,9 +2572,11 @@ mod tests {
             desk_enabled: false,
             ..Default::default()
         };
-        let mut st = OpsState::default();
-        st.seen_needs = Some(HashSet::new());
-        st.seen_out = Some(HashSet::new());
+        let mut st = OpsState {
+            seen_needs: Some(HashSet::new()),
+            seen_out: Some(HashSet::new()),
+            ..Default::default()
+        };
         st.expand.running = true;
         st.expand.rows.insert("s1\u{1f}Lantern Bed".into());
         st.open_board(0.0);
@@ -2640,10 +2642,12 @@ mod tests {
             desk_enabled: false,
             ..Default::default()
         };
-        let mut st = OpsState::default();
-        st.board = Some(board.clone());
-        st.seen_needs = Some(board.needs_samuel.iter().map(Need::key).collect());
-        st.seen_out = Some(HashSet::new());
+        let mut st = OpsState {
+            board: Some(board.clone()),
+            seen_needs: Some(board.needs_samuel.iter().map(Need::key).collect()),
+            seen_out: Some(HashSet::new()),
+            ..Default::default()
+        };
         st.expand.running = true;
         st.expand.more = true;
         for i in board.bucket("running") {
