@@ -62,6 +62,8 @@ pub enum OpsAction {
     TalkTo(String),
     /// "open in Claude".
     OpenSession { session_id: String, title: String },
+    /// Open the agent chat about a board row: "[re: <title>] " prefilled.
+    TalkAbout { title: String },
     /// "Draft IM" on a Desk player: ask the agent, as Samuel, to draft it.
     /// He copies the draft and sends it himself.
     DraftIm { request: String },
@@ -155,6 +157,10 @@ impl Drop for Poller {
 
 #[derive(Default)]
 struct Expand {
+    /// The bucket rows opened to their purpose and next step.
+    rows: HashSet<String>,
+    /// `AURORA_DEMO_OPS=rows`: scroll the buckets into view once.
+    scroll_to_buckets: bool,
     more: bool,
     running: bool,
     waiting: bool,
@@ -202,6 +208,18 @@ pub struct OpsState {
     copied: Option<(String, f64)>,
     pub tab: Tab,
     desk: DeskState,
+    /// The board's place while it is being moved or sized.
+    board_drag: Option<Rect>,
+    /// The ticker's own clock: it stops while the pointer is on it.
+    ticker: TickerClock,
+}
+
+#[derive(Default)]
+struct TickerClock {
+    /// Seconds of scrolling so far.
+    run: f64,
+    /// The frame time it last advanced at.
+    at: Option<f64>,
 }
 
 /// `~` at the start of a path is the home folder.
@@ -520,6 +538,15 @@ impl OpsState {
                     self.seen_out.get_or_insert_with(HashSet::new).remove(&m.id);
                     let list = self.outbox.clone();
                     self.toast_outbox(&list);
+                }
+            }
+            // RUNNING open, with its first two rows opened.
+            "rows" => {
+                self.open_board(now);
+                self.expand.running = true;
+                self.expand.scroll_to_buckets = true;
+                for i in board.bucket("running").iter().take(2) {
+                    self.expand.rows.insert(format!("{}\u{1f}{}", i.session_id, i.title));
                 }
             }
             "board" | "more" | "counts" | "settings" => {
@@ -1029,6 +1056,47 @@ fn draw_tags(ctx: &egui::Context, st: &OpsState, opacity: f32) {
     }
 }
 
+/// The board's height when nobody has sized it, and the smallest it goes.
+const BOARD_H: f32 = 640.0;
+const BOARD_MIN: Vec2 = Vec2::new(340.0, 260.0);
+/// The top bar (the handle that moves it) and the footer (its buttons).
+const BAR_H: f32 = 44.0;
+const FOOT_H: f32 = 48.0;
+
+/// `r` sized between `min` and the work area, and moved inside it.
+fn fit_rect(r: Rect, work: Rect, min: Vec2) -> Rect {
+    let size = vec2(
+        r.width().clamp(min.x.min(work.width()), work.width().max(min.x.min(work.width()))),
+        r.height()
+            .clamp(min.y.min(work.height()), work.height().max(min.y.min(work.height()))),
+    );
+    let x = r.left().clamp(work.left(), (work.right() - size.x).max(work.left()));
+    let y = r.top().clamp(work.top(), (work.bottom() - size.y).max(work.top()));
+    Rect::from_min_size(pos2(x, y), size)
+}
+
+/// Where the board is: where Samuel last put it (per tab), else beside
+/// the badge in its corner.
+fn board_rect(ctx: &egui::Context, st: &OpsState, cfg: &AurynOpsSettings, badge: Rect) -> Rect {
+    let work = crate::ui::layout::work_area(ctx);
+    let saved = if st.tab == Tab::Players { cfg.players_rect } else { cfg.board_rect };
+    let r = match saved {
+        Some([x, y, w, h]) => Rect::from_min_size(pos2(x, y), vec2(w, h)),
+        None => {
+            let w = if st.tab == Tab::Players { PLAYERS_W } else { BOARD_W };
+            let h = BOARD_H.min(work.height() - 8.0);
+            let x = if on_right(cfg.corner) { badge.right() - w } else { badge.left() };
+            let y = if on_top(cfg.corner) {
+                badge.top() - 4.0
+            } else {
+                badge.bottom() - h
+            };
+            Rect::from_min_size(pos2(x, y), vec2(w, h))
+        }
+    };
+    fit_rect(r, work, BOARD_MIN)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_board(
     ctx: &egui::Context,
@@ -1039,221 +1107,139 @@ fn draw_board(
     now: f64,
     out: &mut Vec<OpsAction>,
 ) {
-    // Fades and slides in over 0.3 s, from the badge's place.
+    // Fades in over 0.3 s.
     let t = (((now - st.opened_at) / 0.3).min(1.0)) as f32;
     let ease = 1.0 - (1.0 - t).powi(3);
-    let width = if st.tab == Tab::Players { PLAYERS_W } else { BOARD_W };
-    let x = if on_right(cfg.corner) {
-        badge.right() - width + 20.0 * (1.0 - ease)
-    } else {
-        badge.left() - 20.0 * (1.0 - ease)
-    };
-    let top = if on_top(cfg.corner) {
-        badge.top() - 4.0
-    } else {
-        badge.bottom() - 520.0
-    };
+    let opacity = opacity * ease;
+    let rect = st.board_drag.unwrap_or_else(|| board_rect(ctx, st, cfg, badge));
     let mut close = false;
     let dir = expand_home(&cfg.brain_dir).join("outbox");
     let board = st.board.clone().unwrap_or_default();
     let age = st.board_time.and_then(|t| SystemTime::now().duration_since(t).ok());
     let mut open_viewer = false;
-    panel(ctx, "board", pos2(x, top.max(0.0)), width, opacity * ease, |ui| {
-        // Top bar.
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                hdr(ui, "AURYN // OPS", CYAN);
-                if cfg.desk_enabled {
-                    let players = st.desk.feed.as_ref().map_or(0, |f| f.today.len());
-                    if tab_chip(ui, aurora_i18n::tr!("ops-tab-board"), st.tab == Tab::Board).clicked() {
+    let mut moved: Option<Rect> = None;
+    let mut settled = false;
+    egui::Area::new(egui::Id::unique(("auryn-ops", "board")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+            ui.painter().extend(look::glass_shapes(r, opacity));
+            let bar = Rect::from_min_size(r.min, vec2(r.width(), BAR_H));
+            let foot = Rect::from_min_max(pos2(r.left(), r.bottom() - FOOT_H), r.max);
+            let body = Rect::from_min_max(pos2(r.left(), bar.bottom()), pos2(r.right(), foot.top()));
+
+            // The top bar moves the board; its tabs and close sit over it.
+            let handle = ui
+                .interact(bar, egui::Id::unique(("auryn-ops", "board-move")), Sense::drag())
+                .on_hover_cursor(egui::CursorIcon::Grab);
+            if handle.dragged() {
+                moved = Some(rect.translate(handle.drag_delta()));
+            }
+            settled |= handle.drag_stopped();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(14.0, 0.0))), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    hdr(ui, "AURYN // OPS", CYAN);
+                    if cfg.desk_enabled {
+                        let players = st.desk.feed.as_ref().map_or(0, |f| f.today.len());
+                        if tab_chip(ui, aurora_i18n::tr!("ops-tab-board"), st.tab == Tab::Board).clicked() {
+                            st.tab = Tab::Board;
+                        }
+                        let label = aurora_i18n::tr!("ops-tab-players", count = players.to_string());
+                        if tab_chip(ui, &label, st.tab == Tab::Players).clicked() {
+                            st.tab = Tab::Players;
+                            if let Some(c) = &st.desk.client {
+                                c.refresh();
+                            }
+                        }
+                    } else {
                         st.tab = Tab::Board;
                     }
-                    let label = aurora_i18n::tr!("ops-tab-players", count = players.to_string());
-                    if tab_chip(ui, &label, st.tab == Tab::Players).clicked() {
-                        st.tab = Tab::Players;
-                        if let Some(c) = &st.desk.client {
-                            c.refresh();
-                        }
-                    }
-                } else {
-                    st.tab = Tab::Board;
-                }
-                if st.tab == Tab::Board {
-                    text(ui, &updated(age, st.board_error.as_deref()), 11.0, DIM);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close = close_x(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = close_x(ui);
+                    });
                 });
             });
-        });
-        rule_below(ui, true);
+            look::rule(ui.painter(), r.left(), r.right(), bar.bottom(), true);
 
+            // Everything between the bars scrolls; the width is the panel's,
+            // so text wraps instead of pushing the panel wider.
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("auryn-ops-body", st.tab == Tab::Players))
+                    .auto_shrink([false, false])
+                    .scroll_source(
+                        egui::containers::scroll_area::ScrollSource::SCROLL_BAR | egui::containers::scroll_area::ScrollSource::MOUSE_WHEEL,
+                    )
+                    .show(ui, |ui| {
+                        ui.set_width(body.width());
+                        ui.set_max_width(body.width());
+                        if st.tab == Tab::Players {
+                            draw_players(ui, st, now, out);
+                        } else {
+                            draw_board_body(ui, st, &board, age, now, out);
+                        }
+                        if st.expand.settings {
+                            rule_below(ui, false);
+                            section(ui, |ui| settings_rows(ui, cfg));
+                        }
+                    });
+            });
+
+            // Buttons.
+            look::rule(ui.painter(), r.left(), r.right(), foot.top(), false);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(foot.shrink2(vec2(14.0, 0.0))), |ui| {
+                ui.horizontal_centered(|ui| {
+                    if chip(ui, &aurora_i18n::tr!("ops-talk-to", agent = cfg.agent_name.clone()), CYAN, false).clicked() {
+                        out.push(OpsAction::TalkTo(cfg.agent_name.clone()));
+                    }
+                    let files = aurora_i18n::tr!("ops-files", agent = cfg.agent_name.clone());
+                    if chip(ui, &files, CYAN, st.viewer.open).clicked() {
+                        open_viewer = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        if icon_chip(ui, "settings-filled", aurora_i18n::tr!("ops-settings")).clicked() {
+                            st.expand.settings = !st.expand.settings;
+                        }
+                    });
+                });
+            });
+
+            // The corner grip sizes it.
+            let grip = Rect::from_min_max(r.max - vec2(18.0, 18.0), r.max);
+            let g = ui
+                .interact(grip, egui::Id::unique(("auryn-ops", "board-size")), Sense::drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+            for i in 1..=3 {
+                let d = 4.0 * i as f32;
+                ui.painter().line_segment(
+                    [
+                        pos2(r.right() - 3.0 - d, r.bottom() - 3.0),
+                        pos2(r.right() - 3.0, r.bottom() - 3.0 - d),
+                    ],
+                    Stroke::new(1.0, alpha(CYAN, if g.hovered() { 0.9 } else { 0.45 } * opacity)),
+                );
+            }
+            if g.dragged() {
+                let size = (rect.size() + g.drag_delta()).max(BOARD_MIN);
+                moved = Some(Rect::from_min_size(rect.min, size));
+            }
+            settled |= g.drag_stopped();
+        });
+    if let Some(m) = moved {
+        st.board_drag = Some(fit_rect(m, crate::ui::layout::work_area(ctx), BOARD_MIN));
+    }
+    if settled && let Some(r) = st.board_drag.take() {
+        let saved = Some([r.left(), r.top(), r.width(), r.height()]);
         if st.tab == Tab::Players {
-            draw_players(ui, st, now, out);
-            rule_below(ui, false);
+            cfg.players_rect = saved;
         } else {
-            // Focus.
-            if let Some(f) = &board.focus {
-                section(ui, |ui| {
-                    hdr(ui, aurora_i18n::tr!("ops-focus"), CYAN);
-                    ui.add_space(7.0);
-                    semibold(ui, &f.project, 17.0, TEXT);
-                    if !f.steps.is_empty() {
-                        ui.add_space(9.0);
-                        step_bar(ui, &f.steps, now);
-                    }
-                    ui.add_space(4.0);
-                    if let Some((i, n, label)) = f.current() {
-                        let done: Vec<&str> = f.steps.iter().filter(|s| s.done).map(|s| s.label.as_str()).collect();
-                        let next: Vec<&str> = f.steps.iter().skip(i + 1).filter(|s| !s.done).map(|s| s.label.as_str()).collect();
-                        let mut job = LayoutJob::default();
-                        job.wrap.max_width = ui.available_width();
-                        let family = crate::ui::fonts::semibold(ui.ctx());
-                        let step = aurora_i18n::tr!("ops-step", n = (i + 1).to_string(), of = n.to_string(), label = label.to_owned());
-                        job.append(&step, 0.0, crate::ui::fonts::semibold_format(&family, 12.5, TEXT));
-                        let mut rest = String::new();
-                        if !done.is_empty() {
-                            rest.push(' ');
-                            rest.push_str(&aurora_i18n::tr!("ops-step-done", list = done.join(" · ")));
-                        }
-                        if !next.is_empty() {
-                            rest.push(' ');
-                            rest.push_str(&aurora_i18n::tr!("ops-step-next", list = next.join(" · ")));
-                        }
-                        job.append(&rest, 0.0, egui::TextFormat::simple(FontId::proportional(12.5), DIM));
-                        ui.add(egui::Label::new(job).selectable(false));
-                        ui.add_space(4.0);
-                    }
-                    if !f.where_you_left_off.is_empty() {
-                        text(
-                            ui,
-                            &aurora_i18n::tr!("ops-left-off", text = f.where_you_left_off.clone()),
-                            12.5,
-                            DIM,
-                        );
-                    }
-                });
-                rule_below(ui, false);
-            }
-
-            // Needs you.
-            section(ui, |ui| {
-                hdr(ui, aurora_i18n::tr!("ops-needs-you"), PINK);
-                if board.needs_samuel.is_empty() {
-                    ui.add_space(8.0);
-                    text(ui, aurora_i18n::tr!("ops-needs-none"), 12.5, DIM);
-                }
-                for n in board.needs_samuel.iter().take(TOP_NEEDS) {
-                    ui.add_space(8.0);
-                    let copied = st.copied.as_ref().is_some_and(|(id, at)| *id == n.session_id && now - at < 2.5);
-                    need_row(ui, n, copied, now, out);
-                }
-                let more = board.needs_samuel.len().saturating_sub(TOP_NEEDS);
-                if more > 0 {
-                    ui.add_space(8.0);
-                    let label = if st.expand.more {
-                        aurora_i18n::tr!("ops-fewer").to_owned()
-                    } else {
-                        aurora_i18n::tr!("ops-more", count = more.to_string()).to_owned()
-                    };
-                    if link(ui, &label, CYAN, 12.0).clicked() {
-                        st.expand.more = !st.expand.more;
-                    }
-                    if st.expand.more {
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("auryn-ops-more")
-                            .max_height(220.0)
-                            .show(ui, |ui| {
-                                for n in board.needs_samuel.iter().skip(TOP_NEEDS) {
-                                    let line = format!("{}: {}", n.title, board::shorten(&n.question, 110));
-                                    if list_row(ui, &line, true).clicked() {
-                                        out.push(OpsAction::AskAbout {
-                                            title: n.title.clone(),
-                                            question: n.question.clone(),
-                                        });
-                                    }
-                                }
-                            });
-                    }
-                }
-            });
-            rule_below(ui, false);
-
-            // Counts.
-            section(ui, |ui| {
-                let running = board.bucket("running");
-                let waiting = board.bucket("waiting");
-                let shipped = board.bucket("shipped");
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let w = (ui.available_width() - 20.0) / 3.0;
-                    if count_box(ui, w, running.len(), aurora_i18n::tr!("ops-running"), st.expand.running).clicked() {
-                        st.expand.running = !st.expand.running;
-                    }
-                    if count_box(ui, w, waiting.len(), aurora_i18n::tr!("ops-waiting"), st.expand.waiting).clicked() {
-                        st.expand.waiting = !st.expand.waiting;
-                    }
-                    if count_box(ui, w, shipped.len(), aurora_i18n::tr!("ops-shipped"), st.expand.shipped).clicked() {
-                        st.expand.shipped = !st.expand.shipped;
-                    }
-                });
-                for (on, items) in [
-                    (st.expand.running, &running),
-                    (st.expand.waiting, &waiting),
-                    (st.expand.shipped, &shipped),
-                ] {
-                    if !on {
-                        continue;
-                    }
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("auryn-ops-list", items.as_ptr() as usize))
-                        .max_height(180.0)
-                        .show(ui, |ui| {
-                            for item in items.iter() {
-                                let detail = item
-                                    .next_step
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .or(item.waiting_on.as_deref().filter(|w| !w.is_empty() && *w != "none"))
-                                    .unwrap_or(item.state.as_str());
-                                let line = if detail.is_empty() {
-                                    item.title.clone()
-                                } else {
-                                    format!("{} · {detail}", item.title)
-                                };
-                                list_row(ui, &board::shorten(&line, 120), false);
-                            }
-                        });
-                }
-            });
-            rule_below(ui, false);
+            cfg.board_rect = saved;
         }
-
-        // Buttons.
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if chip(ui, &aurora_i18n::tr!("ops-talk-to", agent = cfg.agent_name.clone()), CYAN, false).clicked() {
-                    out.push(OpsAction::TalkTo(cfg.agent_name.clone()));
-                }
-                let files = aurora_i18n::tr!("ops-files", agent = cfg.agent_name.clone());
-                if chip(ui, &files, CYAN, st.viewer.open).clicked() {
-                    open_viewer = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_chip(ui, "settings-filled", aurora_i18n::tr!("ops-settings")).clicked() {
-                        st.expand.settings = !st.expand.settings;
-                    }
-                });
-            });
-            if st.expand.settings {
-                ui.add_space(10.0);
-                settings_rows(ui, cfg);
-            }
-        });
-    });
+    }
     if open_viewer {
         if st.viewer.open {
             st.viewer.open = false;
@@ -1264,6 +1250,218 @@ fn draw_board(
     if close {
         st.board_open = false;
     }
+}
+
+/// The BOARD tab: focus, what needs Samuel, and the buckets.
+fn draw_board_body(ui: &mut egui::Ui, st: &mut OpsState, board: &Board, age: Option<Duration>, now: f64, out: &mut Vec<OpsAction>) {
+    section(ui, |ui| text(ui, &updated(age, st.board_error.as_deref()), 11.0, DIM));
+    // Focus.
+    if let Some(f) = &board.focus {
+        section(ui, |ui| {
+            hdr(ui, aurora_i18n::tr!("ops-focus"), CYAN);
+            ui.add_space(7.0);
+            semibold(ui, &f.project, 17.0, TEXT);
+            if !f.steps.is_empty() {
+                ui.add_space(9.0);
+                step_bar(ui, &f.steps, now);
+            }
+            ui.add_space(4.0);
+            if let Some((i, n, label)) = f.current() {
+                let done: Vec<&str> = f.steps.iter().filter(|s| s.done).map(|s| s.label.as_str()).collect();
+                let next: Vec<&str> = f.steps.iter().skip(i + 1).filter(|s| !s.done).map(|s| s.label.as_str()).collect();
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = ui.available_width();
+                let family = crate::ui::fonts::semibold(ui.ctx());
+                let step = aurora_i18n::tr!("ops-step", n = (i + 1).to_string(), of = n.to_string(), label = label.to_owned());
+                job.append(&step, 0.0, crate::ui::fonts::semibold_format(&family, 12.5, TEXT));
+                let mut rest = String::new();
+                if !done.is_empty() {
+                    rest.push(' ');
+                    rest.push_str(&aurora_i18n::tr!("ops-step-done", list = done.join(" · ")));
+                }
+                if !next.is_empty() {
+                    rest.push(' ');
+                    rest.push_str(&aurora_i18n::tr!("ops-step-next", list = next.join(" · ")));
+                }
+                job.append(&rest, 0.0, egui::TextFormat::simple(FontId::proportional(12.5), DIM));
+                ui.add(egui::Label::new(job).selectable(false));
+                ui.add_space(4.0);
+            }
+            if !f.where_you_left_off.is_empty() {
+                text(
+                    ui,
+                    &aurora_i18n::tr!("ops-left-off", text = f.where_you_left_off.clone()),
+                    12.5,
+                    DIM,
+                );
+            }
+        });
+        rule_below(ui, false);
+    }
+
+    // Needs you: every one, in full.
+    section(ui, |ui| {
+        hdr(ui, aurora_i18n::tr!("ops-needs-you"), PINK);
+        if board.needs_samuel.is_empty() {
+            ui.add_space(8.0);
+            text(ui, aurora_i18n::tr!("ops-needs-none"), 12.5, DIM);
+        }
+        let shown = if st.expand.more { board.needs_samuel.len() } else { TOP_NEEDS };
+        for n in board.needs_samuel.iter().take(shown) {
+            ui.add_space(8.0);
+            let copied = st.copied.as_ref().is_some_and(|(id, at)| *id == n.session_id && now - at < 2.5);
+            need_row(ui, n, copied, now, out);
+        }
+        let more = board.needs_samuel.len().saturating_sub(TOP_NEEDS);
+        if more > 0 {
+            ui.add_space(8.0);
+            let label = if st.expand.more {
+                aurora_i18n::tr!("ops-fewer").to_owned()
+            } else {
+                aurora_i18n::tr!("ops-more", count = more.to_string()).to_owned()
+            };
+            if link(ui, &label, CYAN, 12.0).clicked() {
+                st.expand.more = !st.expand.more;
+            }
+        }
+    });
+    rule_below(ui, false);
+
+    // The buckets: three tiles the panel's width, each opening its rows.
+    if std::mem::take(&mut st.expand.scroll_to_buckets) {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
+    section(ui, |ui| {
+        let running = board.bucket("running");
+        let waiting = board.bucket("waiting");
+        let shipped = board.bucket("shipped");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let w = ((ui.available_width() - 16.0) / 3.0).floor();
+            if count_box(ui, w, running.len(), aurora_i18n::tr!("ops-running"), st.expand.running).clicked() {
+                st.expand.running = !st.expand.running;
+            }
+            if count_box(ui, w, waiting.len(), aurora_i18n::tr!("ops-waiting"), st.expand.waiting).clicked() {
+                st.expand.waiting = !st.expand.waiting;
+            }
+            if count_box(ui, w, shipped.len(), aurora_i18n::tr!("ops-shipped"), st.expand.shipped).clicked() {
+                st.expand.shipped = !st.expand.shipped;
+            }
+        });
+        for (on, name, items) in [
+            (st.expand.running, aurora_i18n::tr!("ops-running").to_owned(), &running),
+            (st.expand.waiting, aurora_i18n::tr!("ops-waiting").to_owned(), &waiting),
+            (st.expand.shipped, aurora_i18n::tr!("ops-shipped").to_owned(), &shipped),
+        ] {
+            if !on {
+                continue;
+            }
+            ui.add_space(10.0);
+            hdr(ui, &name, CYAN);
+            ui.add_space(4.0);
+            if items.is_empty() {
+                text(ui, aurora_i18n::tr!("ops-bucket-empty"), 12.0, DIM);
+            }
+            for item in items.iter() {
+                let key = format!("{}\u{1f}{}", item.session_id, item.title);
+                let open = st.expand.rows.contains(&key);
+                if item_row(ui, item, open, out) {
+                    if open {
+                        st.expand.rows.remove(&key);
+                    } else {
+                        st.expand.rows.insert(key);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// A row of RUNNING, WAITING or SHIPPED: its title and state; a click opens
+/// its purpose, next step and what it waits on, and a way to talk about it.
+/// Returns whether the row was clicked (open or close it).
+fn item_row(ui: &mut egui::Ui, item: &board::Item, open: bool, out: &mut Vec<OpsAction>) -> bool {
+    let top = ui.cursor().top();
+    let left = ui.min_rect().left();
+    let right = left + ui.available_width();
+    let mut x = left;
+    while x < right {
+        ui.painter()
+            .hline(x..=(x + 3.0).min(right), top, Stroke::new(1.0, alpha(CYAN, 0.15)));
+        x += 6.0;
+    }
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let mut talk = false;
+    let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // A painted chevron: the fonts have no ▸ / ▾.
+            let (c, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+            let m = pos2(c.center().x, c.top() + 8.0);
+            let pts = if open {
+                vec![m + vec2(-4.0, -2.0), m + vec2(4.0, -2.0), m + vec2(0.0, 3.0)]
+            } else {
+                vec![m + vec2(-2.0, -4.0), m + vec2(3.0, 0.0), m + vec2(-2.0, 4.0)]
+            };
+            ui.painter().add(egui::Shape::convex_polygon(pts, CYAN, Stroke::NONE));
+            ui.vertical(|ui| {
+                semibold(ui, &item.title, 12.5, TEXT);
+                let mut sub = item.state.clone();
+                if let Some(ago) = board::ago(&item.last_activity, now_unix_secs()) {
+                    sub = if sub.is_empty() { ago } else { format!("{sub} · {ago}") };
+                }
+                if !sub.is_empty() {
+                    text(ui, &sub, 11.0, DIM);
+                }
+                if open {
+                    for (label, value) in [
+                        (aurora_i18n::tr!("ops-item-purpose"), Some(item.purpose.as_str())),
+                        (aurora_i18n::tr!("ops-item-next"), item.next_step.as_deref()),
+                        (aurora_i18n::tr!("ops-item-waiting"), item.waiting_on.as_deref()),
+                    ] {
+                        let Some(v) = value.map(str::trim).filter(|v| !v.is_empty() && *v != "none") else {
+                            continue;
+                        };
+                        ui.add_space(5.0);
+                        hdr_small(ui, label);
+                        text(ui, v, 12.5, LIST);
+                    }
+                    ui.add_space(8.0);
+                    talk = chip(ui, aurora_i18n::tr!("ops-talk-about"), PINK, true).clicked();
+                    ui.add_space(2.0);
+                }
+            });
+        });
+    });
+    let rect = inner.response.rect;
+    let resp = ui
+        .interact(
+            rect,
+            ui.make_persistent_id(("ops-item", &item.session_id, &item.title)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() || open {
+        ui.painter().set(
+            bg,
+            egui::Shape::rect_filled(rect, 0.0, alpha(CYAN, if resp.hovered() { 0.08 } else { 0.04 })),
+        );
+    }
+    if talk {
+        out.push(OpsAction::TalkAbout { title: item.title.clone() });
+        return false;
+    }
+    resp.clicked()
+}
+
+fn hdr_small(ui: &mut egui::Ui, s: &str) {
+    let job = hdr_job(s, DIM, ui.ctx(), 9.5);
+    ui.add(egui::Label::new(job).selectable(false));
+}
+
+fn now_unix_secs() -> i64 {
+    unix_now() as i64
 }
 
 /// What a write did, in a line under the list.
@@ -1534,6 +1732,7 @@ fn need_row(ui: &mut egui::Ui, n: &Need, copied: bool, now: f64, out: &mut Vec<O
         })
         .show(ui, |ui| {
             ui.set_width(width - 22.0);
+            ui.set_max_width(width - 22.0);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
@@ -1542,30 +1741,40 @@ fn need_row(ui: &mut egui::Ui, n: &Need, copied: bool, now: f64, out: &mut Vec<O
                 ui.painter().circle_filled(c, 7.0, alpha(PINK, 0.18 * a));
                 ui.painter().circle_filled(c, 4.0, alpha(PINK, a));
                 ui.vertical(|ui| {
-                    text(ui, &board::shorten(&n.question, 110), 13.0, TEXT);
+                    text(ui, &n.question, 13.0, TEXT);
                     if let Some(why) = n.reason() {
                         ui.add_space(3.0);
-                        let mut job = LayoutJob::simple(why, FontId::proportional(11.0), PINK_SOFT, ui.available_width());
-                        job.wrap.max_rows = 3;
-                        job.wrap.break_anywhere = false;
-                        job.wrap.overflow_character = Some('…');
-                        ui.add(egui::Label::new(job).selectable(false));
+                        text(ui, &why, 11.0, PINK_SOFT);
                     }
                     ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        text(ui, &format!("{} ·", n.title), 11.0, DIM);
+                    // Title and link on one line when they fit, else the link
+                    // under it: a long session title must never push the link
+                    // past the panel (it widened every card after it).
+                    let title = format!("{} ·", n.title);
+                    let need = |ui: &egui::Ui, s: &str| ui.painter().layout_no_wrap(s.to_owned(), FontId::proportional(11.0), DIM).size().x;
+                    let link_label = if copied {
+                        aurora_i18n::tr!("ops-session-copied", title = n.title.clone()).to_owned()
+                    } else {
+                        aurora_i18n::tr!("ops-open-in-claude").to_owned()
+                    };
+                    let one_line = need(ui, &title) + 4.0 + need(ui, &link_label) <= ui.available_width();
+                    let mut draw_link = |ui: &mut egui::Ui| {
                         if copied {
-                            text(
-                                ui,
-                                &aurora_i18n::tr!("ops-session-copied", title = board::shorten(&n.title, 40)),
-                                11.0,
-                                CYAN,
-                            );
-                        } else if link(ui, aurora_i18n::tr!("ops-open-in-claude"), DIM, 11.0).clicked() {
+                            text(ui, &link_label, 11.0, CYAN);
+                        } else if link(ui, &link_label, DIM, 11.0).clicked() {
                             open_session = true;
                         }
-                    });
+                    };
+                    if one_line {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            text(ui, &title, 11.0, DIM);
+                            draw_link(ui);
+                        });
+                    } else {
+                        text(ui, &title, 11.0, DIM);
+                        draw_link(ui);
+                    }
                 });
             });
         });
@@ -1602,32 +1811,6 @@ fn link(ui: &mut egui::Ui, s: &str, color: Color32, size: f32) -> egui::Response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A line of an expanded list, under a dashed rule.
-fn list_row(ui: &mut egui::Ui, s: &str, clickable: bool) -> egui::Response {
-    let top = ui.cursor().top();
-    let left = ui.min_rect().left();
-    let right = left + ui.available_width();
-    let mut x = left;
-    while x < right {
-        ui.painter()
-            .hline(x..=(x + 3.0).min(right), top, Stroke::new(1.0, alpha(CYAN, 0.15)));
-        x += 6.0;
-    }
-    ui.add_space(5.0);
-    let resp = ui.add(
-        egui::Label::new(egui::RichText::new(s).size(12.5).color(LIST))
-            .wrap()
-            .selectable(false)
-            .sense(if clickable { Sense::click() } else { Sense::hover() }),
-    );
-    ui.add_space(5.0);
-    if clickable {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
-}
-
 fn count_box(ui: &mut egui::Ui, w: f32, n: usize, label: &str, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
     let fill = alpha(CYAN, if on || resp.hovered() { 0.14 } else { 0.06 });
@@ -1659,8 +1842,11 @@ fn settings_rows(ui: &mut egui::Ui, cfg: &mut AurynOpsSettings) {
             (OpsCorner::BottomRight, aurora_i18n::tr!("ops-corner-br")),
             (OpsCorner::BottomLeft, aurora_i18n::tr!("ops-corner-bl")),
         ] {
+            // Choosing a corner also puts the board back beside the badge.
             if chip(ui, label, CYAN, cfg.corner == c).clicked() {
                 cfg.corner = c;
+                cfg.board_rect = None;
+                cfg.players_rect = None;
             }
         }
     });
@@ -1710,15 +1896,23 @@ fn settings_rows(ui: &mut egui::Ui, cfg: &mut AurynOpsSettings) {
     });
 }
 
-fn draw_ticker(ctx: &egui::Context, st: &OpsState, opacity: f32, now: f64) {
+fn draw_ticker(ctx: &egui::Context, st: &mut OpsState, opacity: f32, now: f64) {
     let Some(board) = &st.board else { return };
-    let line = board.ticker();
-    if line.is_empty() {
+    let items = board.ticker_items();
+    if items.is_empty() {
         return;
     }
     let t = (((now - st.opened_at) / 0.3).min(1.0)) as f32;
     let work = crate::ui::layout::work_area(ctx);
     let rect = Rect::from_center_size(pos2(work.center().x, work.bottom() - 62.0 - TICKER.y / 2.0), TICKER);
+    // Its own clock: it runs while nobody is reading it under the pointer.
+    let hovered = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
+    let dt = st.ticker.at.map_or(0.0, |at| (now - at).clamp(0.0, 0.25));
+    st.ticker.at = Some(now);
+    if !hovered {
+        st.ticker.run += dt;
+    }
+    let run = st.ticker.run;
     egui::Area::new(egui::Id::unique(("auryn-ops", "ticker")))
         .order(egui::Order::Foreground)
         .fixed_pos(rect.min)
@@ -1734,15 +1928,19 @@ fn draw_ticker(ctx: &egui::Context, st: &OpsState, opacity: f32, now: f64) {
             ui.painter()
                 .galley(pos2(r.left() + 14.0, r.center().y - head.size().y / 2.0), head, CYAN);
             let lane = Rect::from_min_max(pos2(r.left() + 14.0 + head_w + 12.0, r.top()), pos2(r.right() - 14.0, r.bottom()));
-            let g = ui.painter().layout_no_wrap(line, FontId::proportional(12.5), alpha(LIST, o));
-            // From 40 % into the lane to all the way out, in 28 s.
-            let from = lane.left() + lane.width() * 0.4;
-            let to = lane.left() - g.size().x;
-            // The scroll starts with the line's beginning when the board opens.
-            let x = from + (to - from) * (((now - st.opened_at) / 28.0).fract() as f32);
+            let galleys: Vec<_> = items
+                .into_iter()
+                .map(|s| ui.painter().layout_no_wrap(s, FontId::proportional(12.5), alpha(LIST, o)))
+                .collect();
+            let widths: Vec<f32> = galleys.iter().map(|g| g.size().x).collect();
+            // One item at a time, in from 40 % of the lane, at one speed.
+            let Some((i, x)) = board::ticker_at(&widths, lane.width() * 0.4, board::TICKER_SPEED, run) else {
+                return;
+            };
+            let g = galleys[i].clone();
             ui.painter()
                 .with_clip_rect(lane)
-                .galley(pos2(x, lane.center().y - g.size().y / 2.0), g, LIST);
+                .galley(pos2(lane.left() + x, lane.center().y - g.size().y / 2.0), g, LIST);
             // Words fade out at the lane's left edge instead of being cut.
             let fade = Rect::from_min_max(lane.left_top(), pos2(lane.left() + 36.0, lane.bottom()));
             let solid = alpha(look::NAVY, o);
@@ -1756,6 +1954,9 @@ fn draw_ticker(ctx: &egui::Context, st: &OpsState, opacity: f32, now: f64) {
             mesh.add_triangle(0, 2, 3);
             ui.painter().add(egui::Shape::mesh(mesh));
         });
+    if !hovered {
+        ctx.request_repaint();
+    }
 }
 
 fn draw_viewer(ctx: &egui::Context, st: &mut OpsState, opacity: f32, dir: &Path) {
@@ -1883,6 +2084,79 @@ mod tests {
         assert!(p.ends_with("Developer/auryn/brain"));
         assert!(!p.to_string_lossy().starts_with('~'));
         assert_eq!(expand_home("/abs/x"), PathBuf::from("/abs/x"));
+    }
+
+    /// #3 put its keys between `ops-chat-asking` and that message's own
+    /// indented lines, which went with the last key added: the card's quote
+    /// lost its question, and "Talk to Auryn about this" read as its key.
+    #[test]
+    fn the_overlay_strings_are_whole() {
+        let asking = aurora_i18n::tr!("ops-chat-asking", title = "Hub".to_owned(), question = "Rewards?".to_owned());
+        assert!(asking.contains("Rewards?"), "{asking}");
+        for s in [
+            aurora_i18n::tr!("ops-talk-about").to_owned(),
+            aurora_i18n::tr!("ops-set-desk-toasts").to_owned(),
+            aurora_i18n::tr!("ops-snooze-7").to_owned(),
+            aurora_i18n::tr!("ops-item-waiting").to_owned(),
+        ] {
+            assert!(!s.contains('\n') && !s.starts_with("ops-"), "{s:?}");
+        }
+    }
+
+    /// Samuel's overflow (11 Dec): one need with a session title too long
+    /// for its line pushed "open in Claude" past the edge, and egui widened
+    /// everything after it. The board's area is as wide as what it holds,
+    /// so any row that overflows shows here.
+    #[test]
+    fn nothing_on_the_board_widens_it() {
+        let ctx = egui::Context::default();
+        let long = "SLColonies (Integration: CRM HUD + Agent Chat window + next viewer build + the support tab)";
+        let mut board = board_with(&[("s", &"Run the potion SQL it gives you and confirm both arrived ".repeat(4))]);
+        board.needs_samuel[0].title = long.into();
+        board.projects = vec![board::Project {
+            name: "K".into(),
+            items: (0..12)
+                .map(|i| board::Item {
+                    session_id: format!("s{i}"),
+                    title: format!("{long} {i}"),
+                    purpose: "p ".repeat(200),
+                    bucket: "running".into(),
+                    next_step: Some("Check the master in Ready to go, then build the chest ".repeat(5)),
+                    ..Default::default()
+                })
+                .collect(),
+        }];
+        let mut cfg = AurynOpsSettings {
+            brain_dir: std::env::temp_dir().join("auryn-ops-no-board").to_string_lossy().into_owned(),
+            desk_enabled: false,
+            ..Default::default()
+        };
+        let mut st = OpsState::default();
+        st.board = Some(board.clone());
+        st.seen_needs = Some(board.needs_samuel.iter().map(Need::key).collect());
+        st.seen_out = Some(HashSet::new());
+        st.expand.running = true;
+        st.expand.more = true;
+        for i in board.bucket("running") {
+            st.expand.rows.insert(format!("{}\u{1f}{}", i.session_id, i.title));
+        }
+        st.open_board(0.0);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            st.board = Some(board.clone());
+            let mut out = ctx.run_ui(input(), |ui| {
+                show(ui.ctx(), &mut st, &mut cfg, true);
+            });
+            out.textures_delta.clear();
+        }
+        let area = ctx
+            .memory(|m| m.area_rect(egui::Id::unique(("auryn-ops", "board"))))
+            .expect("the board was drawn");
+        assert_eq!(area.width(), BOARD_W, "the board grew to {area:?}");
+        assert!(area.height() <= 1000.0, "taller than the screen: {area:?}");
     }
 
     fn board_with(needs: &[(&str, &str)]) -> Board {

@@ -17629,6 +17629,8 @@ ops-previous = Previous
 ops-next = Next
 ops-history = History:
 ops-chat-asking = { $title } is asking:
+    { $question }
+    Answer here and I'll pass it on and bring back its reply.
 ops-tab-board = Board
 ops-tab-players = Players ({ $count })
 ops-players-today = Players · Today ({ $count })
@@ -17662,7 +17664,10 @@ ops-greet-hello-tip = Auryn drafts a hello in the agent chat; you send it yourse
 ops-greet-later = Later
 ops-desk-tag = Desk
 ops-set-desk-toasts = Desk players near
-    { $question }
-    Answer here and I'll pass it on and bring back its reply.
+ops-bucket-empty = Nothing here.
+ops-item-purpose = Purpose
+ops-item-next = Next step
+ops-item-waiting = Waiting on
+ops-talk-about = Talk to Auryn about this
 agent-control-talk-to-it = Talk to it
 agent-control-talk-to-it-hint = Address the agent chat to the agent holding the viewer

@@ -63,6 +63,7 @@ impl App {
                 OpsAction::AskAbout { title, question } => self.ops_ask_about(&title, &question),
                 OpsAction::TalkTo(agent) => self.ops_talk_to(&agent),
                 OpsAction::OpenSession { session_id, title } => self.ops_open_session(ctx, &session_id, &title),
+                OpsAction::TalkAbout { title } => self.ops_talk_about(&title),
                 OpsAction::DraftIm { request } => self.ops_draft_im(&request),
                 OpsAction::OfferTeleport { avatar_key } => self.ops_offer_teleport(&avatar_key),
             }
@@ -103,6 +104,14 @@ impl App {
                 log::warn!("auryn ops: question not quoted in the agent chat: {e}");
             }
         }
+        self.ops_open_chat(&agent);
+        self.mcp_bridge.agent_chat_ui.draft = format!("[re: {title}] ");
+    }
+
+    /// A board row: the chat opens to the agent with "[re: <title>] "
+    /// ready for Samuel's words.
+    fn ops_talk_about(&mut self, title: &str) {
+        let agent = self.settings.auryn_ops.agent_name.clone();
         self.ops_open_chat(&agent);
         self.mcp_bridge.agent_chat_ui.draft = format!("[re: {title}] ");
     }

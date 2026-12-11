@@ -2673,6 +2673,10 @@ pub struct AurynOpsSettings {
     pub desk_toasts: bool,
     /// How near counts, in metres (tags and toasts).
     pub desk_radar_m: f32,
+    /// Where Samuel put the board and how big (x, y, w, h); None: beside
+    /// the badge. The PLAYERS tab keeps its own.
+    pub board_rect: Option<[f32; 4]>,
+    pub players_rect: Option<[f32; 4]>,
 }
 
 impl Default for AurynOpsSettings {
@@ -2692,6 +2696,8 @@ impl Default for AurynOpsSettings {
             desk_key_file: "~/.config/auryn/desk-hud-key".to_owned(),
             desk_toasts: true,
             desk_radar_m: 25.0,
+            board_rect: None,
+            players_rect: None,
         }
     }
 }

@@ -17417,6 +17417,8 @@ ops-previous = 前へ
 ops-next = 次へ
 ops-history = 履歴:
 ops-chat-asking = { $title } からの質問:
+    { $question }
+    ここで答えてください。伝えて、返事を持ち帰ります。
 ops-tab-board = ボード
 ops-tab-players = プレイヤー ({ $count })
 ops-players-today = プレイヤー · 今日 ({ $count })
@@ -17450,7 +17452,10 @@ ops-greet-hello-tip = Auryn がエージェントチャットにあいさつを�
 ops-greet-later = あとで
 ops-desk-tag = デスク
 ops-set-desk-toasts = 近くのデスクのプレイヤー
-    { $question }
-    ここで答えてください。伝えて、返事を持ち帰ります。
+ops-bucket-empty = ここには何もありません。
+ops-item-purpose = 目的
+ops-item-next = 次のステップ
+ops-item-waiting = 待っているもの
+ops-talk-about = このことを Auryn と話す
 agent-control-talk-to-it = 話しかける
 agent-control-talk-to-it-hint = エージェントチャットの宛先を、ビューアを操作中のエージェントにする
