@@ -20449,7 +20449,7 @@ impl App {
             ),
             &self.ui_images,
         );
-        self.draw_auryn_ops(&ctx);
+        self.draw_auryn_ops(&ctx, projector);
         self.draw_agent_control(&ctx, &p);
         ui::widgets::set_perceptual_volume(&ctx, self.settings.audio.perceptual_volume);
         let island = self.system_island();

@@ -17655,6 +17655,13 @@ ops-player-done = Next step done
 ops-snooze-1 = Snooze 1 day
 ops-snooze-3 = Snooze 3 days
 ops-snooze-7 = Snooze a week
+ops-toast-near = Desk player · { $metres } m away
+ops-toast-online = Desk player · came online
+ops-greet-hello = Draft hello
+ops-greet-hello-tip = Auryn drafts a hello in the agent chat; you send it yourself
+ops-greet-later = Later
+ops-desk-tag = Desk
+ops-set-desk-toasts = Desk players near
     { $question }
     Answer here and I'll pass it on and bring back its reply.
 agent-control-talk-to-it = Talk to it

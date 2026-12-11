@@ -2669,6 +2669,10 @@ pub struct AurynOpsSettings {
     /// The file holding its key (made by SLColonies-Web's
     /// docs/desk-hud-key.sh); `~` is the home folder. Never shown.
     pub desk_key_file: String,
+    /// A toast when a Desk player is near or comes online.
+    pub desk_toasts: bool,
+    /// How near counts, in metres (tags and toasts).
+    pub desk_radar_m: f32,
 }
 
 impl Default for AurynOpsSettings {
@@ -2686,6 +2690,8 @@ impl Default for AurynOpsSettings {
             desk_enabled: true,
             desk_url: "https://slcoloniesroleplay.com/api/desk/hud".to_owned(),
             desk_key_file: "~/.config/auryn/desk-hud-key".to_owned(),
+            desk_toasts: true,
+            desk_radar_m: 25.0,
         }
     }
 }

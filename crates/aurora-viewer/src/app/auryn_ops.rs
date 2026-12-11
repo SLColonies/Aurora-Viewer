@@ -8,8 +8,20 @@ use aurora_net::{ChatType, NetCommand};
 use std::time::Instant;
 
 impl App {
-    pub(super) fn draw_auryn_ops(&mut self, ctx: &egui::Context) {
+    pub(super) fn draw_auryn_ops(&mut self, ctx: &egui::Context, projector: &crate::ui::hud::Projector) {
         let before = self.settings.auryn_ops.clone();
+        // Who is near, for the Desk's tags and greetings: keys go to the
+        // overlay only, which matches them against the feed and draws none.
+        if self.auryn_ops.wants_radar(&self.settings.auryn_ops) {
+            let nearby: Vec<(String, Option<egui::Pos2>, f32)> = crate::ui::people::nearby(&self.world)
+                .into_iter()
+                .map(|(id, _, pos, metres)| {
+                    let head = projector.project(pos + glam::Vec3::Z * 1.1).map(|(p, _)| p);
+                    (id.to_string(), head, metres)
+                })
+                .collect();
+            self.auryn_ops.desk_radar(&self.settings.auryn_ops, &nearby, ctx.input(|i| i.time));
+        }
         let visible = self.windows_drawn();
         let mut actions = auryn_ops::show(ctx, &mut self.auryn_ops, &mut self.settings.auryn_ops, visible);
         if let Some(demo) = self.ops_demo.clone() {

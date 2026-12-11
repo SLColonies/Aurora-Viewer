@@ -17443,6 +17443,13 @@ ops-player-done = 次のステップ完了
 ops-snooze-1 = 1日スヌーズ
 ops-snooze-3 = 3日スヌーズ
 ops-snooze-7 = 1週間スヌーズ
+ops-toast-near = デスクのプレイヤー · { $metres } m 先
+ops-toast-online = デスクのプレイヤー · オンラインになりました
+ops-greet-hello = あいさつを下書き
+ops-greet-hello-tip = Auryn がエージェントチャットにあいさつを下書きします。送信はご自身で
+ops-greet-later = あとで
+ops-desk-tag = デスク
+ops-set-desk-toasts = 近くのデスクのプレイヤー
     { $question }
     ここで答えてください。伝えて、返事を持ち帰ります。
 agent-control-talk-to-it = 話しかける
