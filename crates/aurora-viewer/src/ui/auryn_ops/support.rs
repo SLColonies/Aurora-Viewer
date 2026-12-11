@@ -87,9 +87,9 @@ struct ActAnswer {
 
 /// The promise, in words and how urgent: "due in 5 h", "2 h overdue", or
 /// None when the last word was a mentor's.
-pub fn promise(due_at: Option<&str>, now_secs: i64) -> Option<(String, bool)> {
+pub fn promise(due_at: Option<&str>, now_secs: f64) -> Option<(String, bool)> {
     let due = chrono::DateTime::parse_from_rfc3339(due_at?).ok()?.timestamp();
-    let left = due - now_secs;
+    let left = due - now_secs as i64;
     let hours = |s: i64| (s.abs() + 1800) / 3600;
     Some(if left >= 3600 {
         (
@@ -293,10 +293,10 @@ mod tests {
     fn the_promise_reads_in_hours() {
         let due = "2026-12-11T12:00:00Z";
         let at = chrono::DateTime::parse_from_rfc3339(due).unwrap().timestamp();
-        assert_eq!(promise(Some(due), at - 5 * 3600), Some(("due in 5 h".into(), false)));
-        assert_eq!(promise(Some(due), at - 2 * 3600).map(|p| p.1), Some(true));
-        assert_eq!(promise(Some(due), at + 2 * 3600), Some(("2 h overdue".into(), true)));
-        assert_eq!(promise(None, at), None);
+        assert_eq!(promise(Some(due), (at - 5 * 3600) as f64), Some(("due in 5 h".into(), false)));
+        assert_eq!(promise(Some(due), (at - 2 * 3600) as f64).map(|p| p.1), Some(true));
+        assert_eq!(promise(Some(due), (at + 2 * 3600) as f64), Some(("2 h overdue".into(), true)));
+        assert_eq!(promise(None, at as f64), None);
     }
 
     #[test]

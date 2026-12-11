@@ -52,6 +52,7 @@ pub struct Threads {
 
 impl Threads {
     /// The threads with one open.
+    #[cfg(test)]
     pub fn opened(topic: &str) -> Self {
         Self { open: Some(topic.to_owned()), ..Default::default() }
     }

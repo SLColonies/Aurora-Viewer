@@ -1633,13 +1633,14 @@ fn draw_support(ui: &mut egui::Ui, st: &mut OpsState, brain: &Path, out: &mut Ve
         let s = &mut st.support;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            for (q, key) in [
-                (support::Queue::New, "ops-support-new"),
-                (support::Queue::Ours, "ops-support-ours"),
-                (support::Queue::Theirs, "ops-support-theirs"),
-            ] {
-                let n = s.rows.iter().filter(|r| r.queue == q).count();
-                if tab_chip(ui, &aurora_i18n::tr!(key, count = n.to_string()), s.queue == q).clicked() {
+            for q in [support::Queue::New, support::Queue::Ours, support::Queue::Theirs] {
+                let n = s.rows.iter().filter(|r| r.queue == q).count().to_string();
+                let label = match q {
+                    support::Queue::New => aurora_i18n::tr!("ops-support-new", count = n),
+                    support::Queue::Ours => aurora_i18n::tr!("ops-support-ours", count = n),
+                    support::Queue::Theirs => aurora_i18n::tr!("ops-support-theirs", count = n),
+                };
+                if tab_chip(ui, &label, s.queue == q).clicked() {
                     s.queue = q;
                 }
             }
@@ -1696,7 +1697,7 @@ fn draw_support(ui: &mut egui::Ui, st: &mut OpsState, brain: &Path, out: &mut Ve
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_ticket(ui: &mut egui::Ui, st: &mut OpsState, number: u32, brain: &Path, now: f64, unix: i64, out: &mut Vec<OpsAction>) {
+fn draw_ticket(ui: &mut egui::Ui, st: &mut OpsState, number: u32, brain: &Path, now: f64, unix: f64, out: &mut Vec<OpsAction>) {
     let mut act: Option<(&'static str, Option<String>)> = None;
     let mut back = false;
     let mut discard = false;
@@ -1769,7 +1770,7 @@ fn draw_ticket(ui: &mut egui::Ui, st: &mut OpsState, number: u32, brain: &Path, 
                 .desired_width(w)
                 .desired_rows(4)
                 .text_color(TEXT)
-                .hint_text(RichText::new(aurora_i18n::tr!("ops-support-no-draft")).color(DIM)),
+                .hint_text(egui::RichText::new(aurora_i18n::tr!("ops-support-no-draft")).color(DIM)),
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -1781,13 +1782,14 @@ fn draw_ticket(ui: &mut egui::Ui, st: &mut OpsState, number: u32, brain: &Path, 
                 if !s.reply.is_empty() && chip(ui, aurora_i18n::tr!("ops-support-discard"), DIM, false).clicked() {
                     discard = true;
                 }
-                let claim = if t.row.queue == support::Queue::Ours {
-                    ("unclaim", "ops-support-unclaim")
+                let ours = t.row.queue == support::Queue::Ours;
+                let label = if ours {
+                    aurora_i18n::tr!("ops-support-unclaim")
                 } else {
-                    ("claim", "ops-support-claim")
+                    aurora_i18n::tr!("ops-support-claim")
                 };
-                if chip(ui, aurora_i18n::tr!(claim.1), CYAN, false).clicked() {
-                    act = Some((claim.0, None));
+                if chip(ui, label, CYAN, false).clicked() {
+                    act = Some((if ours { "unclaim" } else { "claim" }, None));
                 }
                 if chip(ui, aurora_i18n::tr!("ops-support-close"), CYAN, false).clicked() {
                     act = Some(("close", None));
@@ -2319,7 +2321,7 @@ fn settings_rows(ui: &mut egui::Ui, cfg: &mut AurynOpsSettings) {
 
 /// The tickets that are ours or nobody's and due within four hours or
 /// overdue, as ticker lines (concept C).
-fn support_ticker(rows: &[support::Row], unix: i64) -> Vec<String> {
+fn support_ticker(rows: &[support::Row], unix: f64) -> Vec<String> {
     rows.iter()
         .filter(|r| r.queue != support::Queue::Theirs)
         .filter_map(|r| {
