@@ -17668,6 +17668,11 @@ ops-greet-hello-tip = Auryn prépare un bonjour dans le chat agent ; vous l'envo
 ops-greet-later = Plus tard
 ops-desk-tag = Desk
 ops-set-desk-toasts = Joueurs du Desk proches
+ops-bucket-empty = Rien ici.
+ops-item-purpose = Objectif
+ops-item-next = Prochaine étape
+ops-item-waiting = En attente de
+ops-talk-about = En parler à Auryn
     { $question }
     Répondez ici, je transmets et je vous rapporte sa réponse.
 agent-control-talk-to-it = Lui parler

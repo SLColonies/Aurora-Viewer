@@ -78,17 +78,60 @@ impl Board {
             .collect()
     }
 
-    /// The ticker's line: what is running, and its next step.
-    pub fn ticker(&self) -> String {
+    /// The ticker's items, one at a time: what is running and its next
+    /// step, each cut at `TICKER_ITEM_MAX` characters (the rows hold the
+    /// full text).
+    pub fn ticker_items(&self) -> Vec<String> {
         self.bucket("running")
             .iter()
-            .map(|i| match i.next_step.as_deref().filter(|s| !s.is_empty()) {
-                Some(next) => format!("{}: {next}", i.title),
-                None => i.title.clone(),
+            .map(|i| {
+                let line = match i.next_step.as_deref().filter(|s| !s.is_empty()) {
+                    Some(next) => format!("{}: {next}", i.title),
+                    None => i.title.clone(),
+                };
+                shorten(&line, TICKER_ITEM_MAX)
             })
-            .collect::<Vec<_>>()
-            .join("  ·  ")
+            .collect()
     }
+}
+
+/// How fast the ticker moves, in points a second, whatever its text.
+pub const TICKER_SPEED: f32 = 40.0;
+/// The longest an item runs in the ticker.
+pub const TICKER_ITEM_MAX: usize = 120;
+
+/// Where the ticker is after `run` seconds of scrolling: which item is
+/// crossing and the x of its left edge, from the lane's left. Each item
+/// comes in at `start` and leaves when its right edge passes 0, at `speed`,
+/// then the next one comes; after the last, the first again.
+pub fn ticker_at(widths: &[f32], start: f32, speed: f32, run: f64) -> Option<(usize, f32)> {
+    let span = |w: f32| f64::from((start + w.max(0.0)) / speed);
+    let total: f64 = widths.iter().map(|w| span(*w)).sum();
+    if widths.is_empty() || total <= 0.0 {
+        return None;
+    }
+    let mut t = run.rem_euclid(total);
+    for (i, w) in widths.iter().enumerate() {
+        let d = span(*w);
+        if t < d {
+            return Some((i, start - speed * t as f32));
+        }
+        t -= d;
+    }
+    Some((widths.len() - 1, -widths[widths.len() - 1]))
+}
+
+/// "4 min ago", "3 h ago", "2 d ago" from an RFC 3339 time; None if it
+/// does not read.
+pub fn ago(when: &str, now_secs: i64) -> Option<String> {
+    let t = chrono::DateTime::parse_from_rfc3339(when.trim()).ok()?.timestamp();
+    let s = (now_secs - t).max(0);
+    Some(match s {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86_400 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86_400),
+    })
 }
 
 impl Need {
@@ -177,7 +220,7 @@ mod tests {
         assert_eq!(b.bucket("running").len(), 2);
         assert_eq!(b.bucket("shipped").len(), 1);
         assert_eq!(b.needs_samuel.len(), 2);
-        assert_eq!(b.ticker(), "Merge: Build it  ·  CRM");
+        assert_eq!(b.ticker_items(), ["Merge: Build it", "CRM"]);
         let f = b.focus.expect("focus");
         assert_eq!(f.current(), Some((1, 2, "Overlay")));
     }
@@ -235,5 +278,38 @@ mod tests {
         assert_eq!(shorten("abc", 5), "abc");
         assert_eq!(shorten("abcdefgh", 5), "abcd…");
         assert_eq!(shorten("ééééééé", 4), "ééé…");
+    }
+
+    #[test]
+    fn the_ticker_moves_at_one_speed_whatever_its_length() {
+        for widths in [vec![80.0_f32], vec![5000.0], vec![120.0, 3000.0, 40.0]] {
+            for run in [0.0, 0.5, 3.0, 17.25] {
+                let (i, x) = ticker_at(&widths, 300.0, TICKER_SPEED, run).unwrap();
+                let (j, y) = ticker_at(&widths, 300.0, TICKER_SPEED, run + 0.5).unwrap();
+                if i == j {
+                    assert!((x - y - TICKER_SPEED * 0.5).abs() < 0.01, "{widths:?} at {run}: {x} -> {y}");
+                }
+            }
+        }
+        // A long item holds the lane until it has crossed, then the next comes in.
+        let w = [1000.0, 200.0];
+        assert_eq!(ticker_at(&w, 300.0, 40.0, 0.0), Some((0, 300.0)));
+        assert_eq!(ticker_at(&w, 300.0, 40.0, 32.0).map(|p| p.0), Some(0));
+        assert_eq!(ticker_at(&w, 300.0, 40.0, 33.0), Some((1, 300.0 - 40.0 * 0.5)));
+        assert_eq!(ticker_at(&w, 300.0, 40.0, 32.5 + 12.5), Some((0, 300.0)));
+        assert_eq!(ticker_at(&[], 300.0, 40.0, 1.0), None);
+    }
+
+    #[test]
+    fn ticker_items_are_capped_and_ages_read() {
+        let mut b = Board::parse(SAMPLE).unwrap();
+        b.projects[0].items[0].next_step = Some("x".repeat(500));
+        let items = b.ticker_items();
+        assert_eq!(items[0].chars().count(), TICKER_ITEM_MAX);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z").unwrap().timestamp();
+        assert_eq!(ago("2026-12-11T09:56:00Z", now).as_deref(), Some("4 min ago"));
+        assert_eq!(ago("2026-12-11T07:00:00+00:00", now).as_deref(), Some("3 h ago"));
+        assert_eq!(ago("2026-12-09T10:00:00Z", now).as_deref(), Some("2 d ago"));
+        assert_eq!(ago("", now), None);
     }
 }

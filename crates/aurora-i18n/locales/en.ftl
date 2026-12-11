@@ -17662,6 +17662,11 @@ ops-greet-hello-tip = Auryn drafts a hello in the agent chat; you send it yourse
 ops-greet-later = Later
 ops-desk-tag = Desk
 ops-set-desk-toasts = Desk players near
+ops-bucket-empty = Nothing here.
+ops-item-purpose = Purpose
+ops-item-next = Next step
+ops-item-waiting = Waiting on
+ops-talk-about = Talk to Auryn about this
     { $question }
     Answer here and I'll pass it on and bring back its reply.
 agent-control-talk-to-it = Talk to it
