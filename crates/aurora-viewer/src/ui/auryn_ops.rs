@@ -24,6 +24,7 @@ pub mod desk;
 pub mod look;
 pub mod outbox;
 pub mod signals;
+pub mod support;
 
 use self::board::{Board, Need};
 use self::look::{CYAN, DIM, LIST, PINK, PINK_SOFT, TEXT, alpha};
@@ -64,6 +65,8 @@ pub enum OpsAction {
     OpenSession { session_id: String, title: String },
     /// Open the agent chat about a board row: "[re: <title>] " prefilled.
     TalkAbout { title: String },
+    /// A ticket's person: their profile, or an IM window (nothing is sent).
+    Avatar { key: String, im: bool },
     /// "Draft IM" on a Desk player: ask the agent, as Samuel, to draft it.
     /// He copies the draft and sends it himself.
     DraftIm { request: String },
@@ -72,11 +75,12 @@ pub enum OpsAction {
 }
 
 /// The board's two faces.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Hash, Debug)]
 pub enum Tab {
     #[default]
     Board,
     Players,
+    Support,
 }
 
 /// The Welcome Desk's side of the overlay (`desk`).
@@ -99,6 +103,27 @@ struct DeskState {
     /// `AURORA_DEMO_OPS=greet`: a tag mid-screen for its stage (the demo
     /// world has nobody in it).
     demo_tag: Option<String>,
+}
+
+/// The SUPPORT tab's side (`support`).
+#[derive(Default)]
+struct SupportState {
+    client: Option<support::Client>,
+    url: String,
+    rows: Vec<support::Row>,
+    time: Option<SystemTime>,
+    error: Option<String>,
+    /// The queue shown.
+    queue: support::Queue,
+    /// The ticket open, and its conversation once read.
+    open: Option<u32>,
+    thread: Option<support::Thread>,
+    /// The reply box: Auryn's draft, or what Samuel made of it.
+    reply: String,
+    reply_for: Option<u32>,
+    /// An act on its way: the buttons wait.
+    busy: bool,
+    status: Option<(String, bool, f64)>,
 }
 
 /// A small DESK tag over a Desk player's head: their stage, and how far.
@@ -212,6 +237,9 @@ pub struct OpsState {
     board_drag: Option<Rect>,
     /// The ticker's own clock: it stops while the pointer is on it.
     ticker: TickerClock,
+    support: SupportState,
+    /// The Players row whose drawer is open (its ref).
+    drawer: Option<String>,
     /// Agent Chat replies not read yet, by topic (card title): a dot on
     /// the card. Set by the app each frame.
     pub chat_unread: HashMap<String, usize>,
@@ -299,6 +327,7 @@ impl OpsState {
             self.seen_out = None;
         }
         self.feed_desk(ctx, cfg);
+        self.feed_support(ctx, cfg);
         let Some(poller) = &self.poller else { return };
         let mut feeds = Vec::new();
         loop {
@@ -382,6 +411,86 @@ impl OpsState {
                 }
             }
             ctx.request_repaint();
+        }
+    }
+
+    /// Starts or stops the support thread with the Desk's, and takes what it read.
+    fn feed_support(&mut self, ctx: &egui::Context, cfg: &AurynOpsSettings) {
+        if !cfg.desk_enabled || cfg.desk_url.trim().is_empty() {
+            self.support.client = None;
+            return;
+        }
+        let url = support::url_from_desk(&cfg.desk_url);
+        if self.support.client.is_none() || self.support.url != url {
+            self.support.client = Some(support::spawn(url.clone(), expand_home(&cfg.desk_key_file), ctx.clone()));
+            self.support.url = url;
+        }
+        let now = ctx.input(|i| i.time);
+        let brain = expand_home(&cfg.brain_dir);
+        let Some(client) = &self.support.client else { return };
+        let mut msgs = Vec::new();
+        while let Ok(m) = client.try_recv() {
+            msgs.push(m);
+        }
+        for m in msgs {
+            let s = &mut self.support;
+            match m {
+                support::Msg::Queue(Ok(rows), time) => {
+                    s.rows = rows;
+                    s.time = Some(time);
+                    s.error = None;
+                }
+                support::Msg::Queue(Err(e), _) => s.error = Some(e),
+                support::Msg::Thread(Ok(t)) => {
+                    if s.open == Some(t.row.number) {
+                        if s.reply_for != Some(t.row.number) {
+                            s.reply = support::read_draft(&brain, t.row.number).unwrap_or_default();
+                            s.reply_for = Some(t.row.number);
+                        }
+                        s.thread = Some(t);
+                    }
+                }
+                support::Msg::Thread(Err(e)) => s.status = Some((e, false, now)),
+                support::Msg::Did { action, number, result } => {
+                    s.busy = false;
+                    match result {
+                        Ok((thread, problem)) => {
+                            if action == "reply" {
+                                support::discard_draft(&brain, number);
+                                s.reply.clear();
+                            }
+                            if let Some(t) = thread
+                                && s.open == Some(number)
+                            {
+                                s.thread = Some(t);
+                            }
+                            let line = problem.unwrap_or_else(|| support_done_line(action, number));
+                            s.status = Some((line, true, now));
+                        }
+                        Err(e) => s.status = Some((e, false, now)),
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Opens a ticket in the SUPPORT tab (from its queue, or a Players drawer).
+    fn open_ticket(&mut self, number: u32) {
+        self.tab = Tab::Support;
+        self.support.open = Some(number);
+        if self.support.thread.as_ref().is_some_and(|t| t.row.number != number) {
+            self.support.thread = None;
+        }
+        if let Some(c) = &self.support.client {
+            c.send(support::Cmd::Open(number));
+        }
+    }
+
+    fn support_act(&mut self, action: &'static str, number: u32, body: Option<String>) {
+        if let Some(c) = &self.support.client {
+            self.support.busy = true;
+            c.send(support::Cmd::Act { action, number, body });
         }
     }
 
@@ -1082,11 +1191,11 @@ pub(crate) fn fit_rect(r: Rect, work: Rect, min: Vec2) -> Rect {
 /// the badge in its corner.
 fn board_rect(ctx: &egui::Context, st: &OpsState, cfg: &AurynOpsSettings, badge: Rect) -> Rect {
     let work = crate::ui::layout::work_area(ctx);
-    let saved = if st.tab == Tab::Players { cfg.players_rect } else { cfg.board_rect };
+    let saved = if st.tab != Tab::Board { cfg.players_rect } else { cfg.board_rect };
     let r = match saved {
         Some([x, y, w, h]) => Rect::from_min_size(pos2(x, y), vec2(w, h)),
         None => {
-            let w = if st.tab == Tab::Players { PLAYERS_W } else { BOARD_W };
+            let w = if st.tab != Tab::Board { PLAYERS_W } else { BOARD_W };
             let h = BOARD_H.min(work.height() - 8.0);
             let x = if on_right(cfg.corner) { badge.right() - w } else { badge.left() };
             let y = if on_top(cfg.corner) {
@@ -1157,6 +1266,14 @@ fn draw_board(
                                 c.refresh();
                             }
                         }
+                        let owed = st.support.rows.iter().filter(|r| r.queue != support::Queue::Theirs).count();
+                        let label = aurora_i18n::tr!("ops-tab-support", count = owed.to_string());
+                        if tab_chip(ui, &label, st.tab == Tab::Support).clicked() {
+                            st.tab = Tab::Support;
+                            if let Some(c) = &st.support.client {
+                                c.send(support::Cmd::Refresh);
+                            }
+                        }
                     } else {
                         st.tab = Tab::Board;
                     }
@@ -1171,7 +1288,7 @@ fn draw_board(
             // so text wraps instead of pushing the panel wider.
             ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt(("auryn-ops-body", st.tab == Tab::Players))
+                    .id_salt(("auryn-ops-body", st.tab))
                     .auto_shrink([false, false])
                     .scroll_source(
                         egui::containers::scroll_area::ScrollSource::SCROLL_BAR | egui::containers::scroll_area::ScrollSource::MOUSE_WHEEL,
@@ -1181,6 +1298,8 @@ fn draw_board(
                         ui.set_max_width(body.width());
                         if st.tab == Tab::Players {
                             draw_players(ui, st, now, out);
+                        } else if st.tab == Tab::Support {
+                            draw_support(ui, st, &expand_home(&cfg.brain_dir), out);
                         } else {
                             draw_board_body(ui, st, &board, age, now, out);
                         }
@@ -1237,7 +1356,7 @@ fn draw_board(
     }
     if settled && let Some(r) = st.board_drag.take() {
         let saved = Some([r.left(), r.top(), r.width(), r.height()]);
-        if st.tab == Tab::Players {
+        if st.tab != Tab::Board {
             cfg.players_rect = saved;
         } else {
             cfg.board_rect = saved;
@@ -1488,6 +1607,261 @@ fn now_unix_secs() -> i64 {
 }
 
 /// What a write did, in a line under the list.
+fn support_done_line(action: &str, number: u32) -> String {
+    let n = number.to_string();
+    match action {
+        "claim" => aurora_i18n::tr!("ops-support-did-claim", number = n),
+        "unclaim" => aurora_i18n::tr!("ops-support-did-unclaim", number = n),
+        "reply" => aurora_i18n::tr!("ops-support-did-reply", number = n),
+        _ => aurora_i18n::tr!("ops-support-did-close", number = n),
+    }
+    .to_owned()
+}
+
+/// SUPPORT (concept B): New / Ours / Theirs, each ticket with its promise;
+/// one opens to its conversation, Auryn's draft in the reply box, and the
+/// Desk's acts. Nothing goes to the player until Send.
+fn draw_support(ui: &mut egui::Ui, st: &mut OpsState, brain: &Path, out: &mut Vec<OpsAction>) {
+    let now = ui.input(|i| i.time);
+    let unix = unix_now();
+    if let Some(number) = st.support.open {
+        draw_ticket(ui, st, number, brain, now, unix, out);
+        return;
+    }
+    let mut open: Option<u32> = None;
+    section(ui, |ui| {
+        let s = &mut st.support;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (q, key) in [
+                (support::Queue::New, "ops-support-new"),
+                (support::Queue::Ours, "ops-support-ours"),
+                (support::Queue::Theirs, "ops-support-theirs"),
+            ] {
+                let n = s.rows.iter().filter(|r| r.queue == q).count();
+                if tab_chip(ui, &aurora_i18n::tr!(key, count = n.to_string()), s.queue == q).clicked() {
+                    s.queue = q;
+                }
+            }
+        });
+        if let Some(e) = &s.error {
+            ui.add_space(6.0);
+            text(ui, &aurora_i18n::tr!("ops-support-error", reason = e.clone()), 12.0, PINK_SOFT);
+        }
+        let rows: Vec<&support::Row> = s.rows.iter().filter(|r| r.queue == s.queue).collect();
+        if rows.is_empty() && s.error.is_none() {
+            ui.add_space(8.0);
+            text(ui, aurora_i18n::tr!("ops-support-none"), 12.5, DIM);
+        }
+        for r in rows {
+            ui.add_space(6.0);
+            let top = ui.cursor().top();
+            let left = ui.min_rect().left();
+            let width = ui.available_width();
+            look::rule(ui.painter(), left, left + width, top, false);
+            ui.add_space(6.0);
+            let inner = ui.vertical(|ui| {
+                ui.set_max_width(width);
+                semibold(ui, &format!("#{} · {}", r.number, r.player), 13.5, TEXT);
+                if let Some(subj) = r.subject.as_deref().filter(|x| !x.is_empty()) {
+                    text(ui, subj, 12.0, LIST);
+                }
+                if !r.preview.is_empty() {
+                    text(ui, &r.preview, 11.5, DIM);
+                }
+                let mut bits = Vec::new();
+                if let Some((p, _)) = support::promise(r.due_at.as_deref(), unix) {
+                    bits.push(p);
+                }
+                if let Some(who) = &r.claimed_by {
+                    bits.push(aurora_i18n::tr!("ops-support-claimed-by", name = who.clone()).to_owned());
+                }
+                if !bits.is_empty() {
+                    let urgent = support::promise(r.due_at.as_deref(), unix).is_some_and(|p| p.1);
+                    text(ui, &bits.join(" · "), 11.5, if urgent { PINK } else { CYAN });
+                }
+            });
+            let resp = ui
+                .interact(inner.response.rect, ui.make_persistent_id(("ops-ticket", r.number)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                open = Some(r.number);
+            }
+        }
+    });
+    if let Some(n) = open {
+        st.open_ticket(n);
+    }
+    let _ = out;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ticket(ui: &mut egui::Ui, st: &mut OpsState, number: u32, brain: &Path, now: f64, unix: i64, out: &mut Vec<OpsAction>) {
+    let mut act: Option<(&'static str, Option<String>)> = None;
+    let mut back = false;
+    let mut discard = false;
+    section(ui, |ui| {
+        let s = &mut st.support;
+        if chip(ui, aurora_i18n::tr!("ops-support-back"), DIM, false).clicked() {
+            back = true;
+        }
+        ui.add_space(6.0);
+        let Some(t) = s.thread.clone().filter(|t| t.row.number == number) else {
+            text(ui, aurora_i18n::tr!("ops-desk-reading"), 12.5, DIM);
+            return;
+        };
+        semibold(ui, &format!("#{} · {}", t.row.number, t.row.player), 14.5, TEXT);
+        if let Some(subj) = t.row.subject.as_deref().filter(|x| !x.is_empty()) {
+            text(ui, subj, 12.0, LIST);
+        }
+        if let Some((p, urgent)) = support::promise(t.row.due_at.as_deref(), unix) {
+            text(ui, &p, 11.5, if urgent { PINK } else { CYAN });
+        }
+        // The person: their profile, an IM window (nothing is sent), a teleport offer.
+        if let Some(key) = t.row.avatar_key.clone() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if chip(ui, aurora_i18n::tr!("ops-support-profile"), CYAN, false).clicked() {
+                    out.push(OpsAction::Avatar {
+                        key: key.clone(),
+                        im: false,
+                    });
+                }
+                if chip(ui, aurora_i18n::tr!("ops-support-im"), CYAN, false).clicked() {
+                    out.push(OpsAction::Avatar {
+                        key: key.clone(),
+                        im: true,
+                    });
+                }
+                if chip(ui, aurora_i18n::tr!("ops-support-teleport"), CYAN, false).clicked() {
+                    out.push(OpsAction::OfferTeleport { avatar_key: key.clone() });
+                }
+            });
+        }
+        // The conversation.
+        for m in &t.messages {
+            ui.add_space(8.0);
+            let (who, color) = match m.from.as_str() {
+                "player" => (m.name.clone().unwrap_or_else(|| t.row.player.clone()), CYAN),
+                "mentor" => (
+                    m.name.clone().unwrap_or_else(|| aurora_i18n::tr!("ops-support-mentor").to_owned()),
+                    PINK,
+                ),
+                _ => (aurora_i18n::tr!("ops-support-system").to_owned(), DIM),
+            };
+            hdr_small(ui, &who);
+            let _ = color;
+            text(ui, &m.body, 12.5, TEXT);
+        }
+        if t.status != "open" {
+            ui.add_space(8.0);
+            text(ui, aurora_i18n::tr!("ops-support-closed"), 12.0, DIM);
+            return;
+        }
+        // The reply: Auryn's draft, his to edit; only Send posts.
+        ui.add_space(10.0);
+        hdr_small(ui, aurora_i18n::tr!("ops-support-reply"));
+        ui.add_space(4.0);
+        let w = ui.available_width();
+        ui.add(
+            egui::TextEdit::multiline(&mut s.reply)
+                .desired_width(w)
+                .desired_rows(4)
+                .text_color(TEXT)
+                .hint_text(RichText::new(aurora_i18n::tr!("ops-support-no-draft")).color(DIM)),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_enabled_ui(!s.busy, |ui| {
+                if !s.reply.trim().is_empty() && chip(ui, aurora_i18n::tr!("ops-support-send"), PINK, true).clicked() {
+                    act = Some(("reply", Some(s.reply.trim().to_owned())));
+                }
+                if !s.reply.is_empty() && chip(ui, aurora_i18n::tr!("ops-support-discard"), DIM, false).clicked() {
+                    discard = true;
+                }
+                let claim = if t.row.queue == support::Queue::Ours {
+                    ("unclaim", "ops-support-unclaim")
+                } else {
+                    ("claim", "ops-support-claim")
+                };
+                if chip(ui, aurora_i18n::tr!(claim.1), CYAN, false).clicked() {
+                    act = Some((claim.0, None));
+                }
+                if chip(ui, aurora_i18n::tr!("ops-support-close"), CYAN, false).clicked() {
+                    act = Some(("close", None));
+                }
+                if chip(ui, aurora_i18n::tr!("ops-support-close-quiet"), CYAN, false)
+                    .on_hover_text(aurora_i18n::tr!("ops-support-close-quiet-tip"))
+                    .clicked()
+                {
+                    act = Some(("close-quiet", None));
+                }
+            });
+        });
+        if let Some((line, ok, at)) = &s.status
+            && now - at < 6.0
+        {
+            ui.add_space(6.0);
+            text(ui, line, 12.0, if *ok { CYAN } else { PINK_SOFT });
+        }
+    });
+    if back {
+        st.support.open = None;
+        if let Some(c) = &st.support.client {
+            c.send(support::Cmd::Refresh);
+        }
+    }
+    if discard {
+        support::discard_draft(brain, number);
+        st.support.reply.clear();
+    }
+    if let Some((a, body)) = act {
+        st.support_act(a, number, body);
+    }
+}
+
+/// The Players drawer (concept C): what the Desk knows, and the person's open
+/// ticket as a card that opens it in SUPPORT.
+fn draw_drawer(ui: &mut egui::Ui, item: &desk::Item, tickets: &[support::Row], open: &mut Option<u32>) {
+    let unix = unix_now();
+    ui.add_space(4.0);
+    ui.indent("ops-drawer", |ui| {
+        if let Some(next) = item.next_action.as_deref().filter(|x| !x.is_empty()) {
+            hdr_small(ui, aurora_i18n::tr!("ops-item-next"));
+            text(ui, next, 12.0, LIST);
+        }
+        for r in &item.reasons {
+            text(ui, &r.text, 11.5, DIM);
+        }
+        let ticket = tickets.iter().find(|t| {
+            t.avatar_key.is_some() && t.avatar_key.as_deref().map(str::to_lowercase) == item.avatar_key.as_deref().map(str::to_lowercase)
+        });
+        if let Some(t) = ticket {
+            ui.add_space(6.0);
+            let card = egui::Frame::NONE
+                .stroke(Stroke::new(1.0, alpha(PINK, 0.5)))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    semibold(ui, &aurora_i18n::tr!("ops-support-card", number = t.number.to_string()), 12.5, PINK);
+                    if !t.preview.is_empty() {
+                        text(ui, &t.preview, 11.5, TEXT);
+                    }
+                    if let Some((p, urgent)) = support::promise(t.due_at.as_deref(), unix) {
+                        text(ui, &p, 11.5, if urgent { PINK } else { CYAN });
+                    }
+                    chip(ui, aurora_i18n::tr!("ops-support-open"), PINK, true).clicked()
+                });
+            if card.inner {
+                *open = Some(t.number);
+            }
+        }
+    });
+    ui.add_space(4.0);
+}
+
 fn desk_done_line(action: &str, name: &str) -> String {
     let name = name.to_owned();
     match action {
@@ -1543,6 +1917,7 @@ fn pill_chip(ui: &mut egui::Ui, label: &str, color: Color32) {
 /// PLAYERS · TODAY: the Welcome Desk's Today list, as the website ranks it.
 fn draw_players(ui: &mut egui::Ui, st: &mut OpsState, now: f64, out: &mut Vec<OpsAction>) {
     let mut posts: Vec<desk::Post> = Vec::new();
+    let mut open_ticket: Option<u32> = None;
     section(ui, |ui| {
         let feed = st.desk.feed.clone();
         let count = feed.as_ref().map_or(0, |f| f.today.len());
@@ -1582,7 +1957,27 @@ fn draw_players(ui: &mut egui::Ui, st: &mut OpsState, now: f64, out: &mut Vec<Op
             .show(ui, |ui| {
                 for item in &feed.today {
                     let busy = st.desk.pending.contains(&item.reference);
+                    let top = ui.cursor().top();
                     player_row(ui, item, busy, &mut posts, out);
+                    // The name side opens the drawer (the buttons keep their own clicks).
+                    let row = Rect::from_min_max(
+                        pos2(ui.min_rect().left(), top),
+                        pos2(ui.min_rect().left() + ui.available_width() * 0.55, ui.cursor().top()),
+                    );
+                    if ui
+                        .interact(row, ui.make_persistent_id(("ops-drawer", &item.reference)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        st.drawer = if st.drawer.as_deref() == Some(item.reference.as_str()) {
+                            None
+                        } else {
+                            Some(item.reference.clone())
+                        };
+                    }
+                    if st.drawer.as_deref() == Some(item.reference.as_str()) {
+                        draw_drawer(ui, item, &st.support.rows, &mut open_ticket);
+                    }
                 }
             });
         ui.add_space(8.0);
@@ -1600,6 +1995,9 @@ fn draw_players(ui: &mut egui::Ui, st: &mut OpsState, now: f64, out: &mut Vec<Op
     });
     for p in posts {
         st.desk_post(p);
+    }
+    if let Some(n) = open_ticket {
+        st.open_ticket(n);
     }
 }
 
@@ -1919,9 +2317,30 @@ fn settings_rows(ui: &mut egui::Ui, cfg: &mut AurynOpsSettings) {
     });
 }
 
+/// The tickets that are ours or nobody's and due within four hours or
+/// overdue, as ticker lines (concept C).
+fn support_ticker(rows: &[support::Row], unix: i64) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.queue != support::Queue::Theirs)
+        .filter_map(|r| {
+            let (p, urgent) = support::promise(r.due_at.as_deref(), unix)?;
+            urgent.then(|| {
+                aurora_i18n::tr!(
+                    "ops-support-ticker",
+                    number = r.number.to_string(),
+                    player = r.player.clone(),
+                    due = p
+                )
+                .to_owned()
+            })
+        })
+        .collect()
+}
+
 fn draw_ticker(ctx: &egui::Context, st: &mut OpsState, opacity: f32, now: f64) {
     let Some(board) = &st.board else { return };
-    let items = board.ticker_items();
+    let mut items = support_ticker(&st.support.rows, unix_now());
+    items.extend(board.ticker_items());
     if items.is_empty() {
         return;
     }

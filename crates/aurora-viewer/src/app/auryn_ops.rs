@@ -68,6 +68,11 @@ impl App {
                 OpsAction::TalkAbout { title } => self.ops_talk_about(&title),
                 OpsAction::DraftIm { request } => self.ops_draft_im(&request),
                 OpsAction::OfferTeleport { avatar_key } => self.ops_offer_teleport(&avatar_key),
+                OpsAction::Avatar { key, im } => match key.parse::<uuid::Uuid>() {
+                    Ok(id) if im => self.on_ctx_action(crate::ui::context::CtxAction::Im(id)),
+                    Ok(id) => self.on_ctx_action(crate::ui::context::CtxAction::Profile(id)),
+                    Err(_) => log::warn!("auryn ops: a ticket's avatar does not read"),
+                },
             }
         }
         self.ops_eyepiece();
