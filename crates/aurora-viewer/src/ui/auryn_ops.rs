@@ -1396,7 +1396,15 @@ fn item_row(ui: &mut egui::Ui, item: &board::Item, open: bool, out: &mut Vec<Ops
         ui.set_width(ui.available_width());
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            text(ui, if open { "▾" } else { "▸" }, 12.0, CYAN);
+            // A painted chevron: the fonts have no ▸ / ▾.
+            let (c, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+            let m = pos2(c.center().x, c.top() + 8.0);
+            let pts = if open {
+                vec![m + vec2(-4.0, -2.0), m + vec2(4.0, -2.0), m + vec2(0.0, 3.0)]
+            } else {
+                vec![m + vec2(-2.0, -4.0), m + vec2(3.0, 0.0), m + vec2(-2.0, 4.0)]
+            };
+            ui.painter().add(egui::Shape::convex_polygon(pts, CYAN, Stroke::NONE));
             ui.vertical(|ui| {
                 semibold(ui, &item.title, 12.5, TEXT);
                 let mut sub = item.state.clone();
@@ -2076,6 +2084,23 @@ mod tests {
         assert!(p.ends_with("Developer/auryn/brain"));
         assert!(!p.to_string_lossy().starts_with('~'));
         assert_eq!(expand_home("/abs/x"), PathBuf::from("/abs/x"));
+    }
+
+    /// #3 put its keys between `ops-chat-asking` and that message's own
+    /// indented lines, which went with the last key added: the card's quote
+    /// lost its question, and "Talk to Auryn about this" read as its key.
+    #[test]
+    fn the_overlay_strings_are_whole() {
+        let asking = aurora_i18n::tr!("ops-chat-asking", title = "Hub".to_owned(), question = "Rewards?".to_owned());
+        assert!(asking.contains("Rewards?"), "{asking}");
+        for s in [
+            aurora_i18n::tr!("ops-talk-about").to_owned(),
+            aurora_i18n::tr!("ops-set-desk-toasts").to_owned(),
+            aurora_i18n::tr!("ops-snooze-7").to_owned(),
+            aurora_i18n::tr!("ops-item-waiting").to_owned(),
+        ] {
+            assert!(!s.contains('\n') && !s.starts_with("ops-"), "{s:?}");
+        }
     }
 
     /// Samuel's overflow (11 Dec): one need with a session title too long
