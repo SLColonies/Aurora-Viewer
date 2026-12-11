@@ -5164,7 +5164,9 @@ impl App {
         };
         let pending_approval = if pending_hint { approvals.next_pending() } else { None };
         let chat_open = self.mcp_bridge.agent_chat_ui.open;
-        let chat_snapshot = if chat_open || human_chat.has_ui_attention() {
+        // The OPS threads keep reading while a card still has a dot.
+        let threads_unread = self.settings.auryn_ops.enabled && self.mcp_bridge.agent_chat_ui.threads.unread_total() > 0;
+        let chat_snapshot = if chat_open || threads_unread || human_chat.has_ui_attention() {
             human_chat.snapshot_for_ui()
         } else {
             aurora_mcp::HumanChatSnapshot {
@@ -5175,6 +5177,9 @@ impl App {
                 known_agents: Vec::new(),
             }
         };
+        if self.settings.auryn_ops.enabled && (chat_open || threads_unread || human_chat.has_ui_attention()) {
+            self.mcp_bridge.agent_chat_ui.threads.update(&chat_snapshot, chat_open);
+        }
         if chat_open && chat_snapshot.unread_for_human > 0 {
             human_chat.mark_seen_by_human();
         }

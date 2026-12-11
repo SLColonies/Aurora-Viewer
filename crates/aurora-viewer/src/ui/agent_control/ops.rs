@@ -7,6 +7,7 @@
 //! transcript, "To:", Enter to send, Shift+Enter for a new line, Escape to
 //! leave the field, the draft the board's "[re: <title>] " starts.
 
+use super::threads;
 use super::{AgentChatUiState, AgentControlAction, consume_exact_key, draw_lease_and_approval_section, submit};
 use crate::theme::Palette;
 use crate::ui::auryn_ops::look::{self, CYAN, DIM, PINK, PINK_SOFT, TEXT, alpha};
@@ -69,9 +70,6 @@ pub(super) fn show(
                     let title = ui.painter().layout_job(hdr_job("AURYN // CHAT", CYAN, ui.ctx(), 11.0));
                     let (t, _) = ui.allocate_exact_size(title.size(), Sense::hover());
                     ui.painter().galley(t.min, title, CYAN);
-                    if chat.unread_for_human > 0 {
-                        small(ui, &chat.unread_for_human.to_string(), PINK);
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if text_button(ui, "×", 18.0, DIM)
                             .on_hover_text(aurora_i18n::tr!("agent-chat-close"))
@@ -104,6 +102,8 @@ pub(super) fn show(
                     ui.add(egui::Label::new(RichText::new(prompt).size(12.5).strong().color(PINK)).wrap());
                     ui.add_space(6.0);
                 }
+                thread_tabs(ui, chat, &mut chat_ui.threads);
+                ui.add_space(6.0);
                 if available_agents.len() >= 2 {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -119,64 +119,64 @@ pub(super) fn show(
                     });
                     ui.add_space(6.0);
                 }
-                transcript(ui, chat);
+                transcript(ui, chat, &chat_ui.threads);
             });
 
             // The field.
             look::rule(ui.painter(), r.left(), r.right(), input.top(), false);
             let mut send = false;
             ui.scope_builder(egui::UiBuilder::new().max_rect(input.shrink2(vec2(14.0, 10.0))), |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let send_w = 74.0;
-                    let field = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width() - send_w - 10.0, INPUT_H - 30.0));
-                    ui.painter().rect_filled(field, 0.0, alpha(look::NAVY_PLATE, 0.9));
-                    let input_id = ui.make_persistent_id("agent_chat_input");
-                    let has_focus = ui.memory(|m| m.has_focus(input_id));
-                    ui.painter().rect_stroke(
-                        field,
-                        0.0,
-                        Stroke::new(1.0, alpha(CYAN, if has_focus { 0.8 } else { 0.35 })),
-                        egui::StrokeKind::Inside,
-                    );
-                    if has_focus {
-                        if consume_exact_key(ui, egui::Key::Enter, egui::Modifiers::NONE) {
-                            send = true;
-                            chat_ui.focus_input_next_frame = true;
-                        } else if consume_exact_key(ui, egui::Key::Escape, egui::Modifiers::NONE) {
-                            ui.memory_mut(|m| m.surrender_focus(input_id));
-                        }
-                    }
-                    let resp = ui
-                        .scope_builder(egui::UiBuilder::new().max_rect(field.shrink(6.0)), |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("agent_chat_ops_input")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    crate::ui::widgets::text_field(ui, true, &mut chat_ui.draft, |buf, ui| {
-                                        egui::TextEdit::multiline(buf)
-                                            .id(input_id)
-                                            .frame(egui::Frame::NONE)
-                                            .text_color(TEXT)
-                                            .font(FontId::proportional(13.0))
-                                            .desired_width(ui.available_width())
-                                            .desired_rows(2)
-                                            .lock_focus(true)
-                                            .hint_text(RichText::new(aurora_i18n::tr!("agent-chat-placeholder")).color(DIM))
-                                    })
-                                })
-                                .inner
-                        })
-                        .inner;
-                    if chat_ui.focus_input_next_frame {
-                        resp.request_focus();
-                        chat_ui.focus_input_next_frame = false;
-                    }
-                    ui.allocate_space(vec2(field.width(), 0.0));
-                    if send_button(ui, aurora_i18n::tr!("agent-chat-send"), vec2(send_w, 30.0)).clicked() {
+                // Placed, not laid out in a row: a row counted the field
+                // twice and widened the window past the size he gave it.
+                let send_w = 74.0;
+                let inner = ui.max_rect();
+                let field = Rect::from_min_size(inner.min, vec2(inner.width() - send_w - 10.0, INPUT_H - 30.0));
+                let send_rect = Rect::from_min_size(pos2(field.right() + 10.0, inner.top()), vec2(send_w, 30.0));
+                ui.painter().rect_filled(field, 0.0, alpha(look::NAVY_PLATE, 0.9));
+                let input_id = ui.make_persistent_id("agent_chat_input");
+                let has_focus = ui.memory(|m| m.has_focus(input_id));
+                ui.painter().rect_stroke(
+                    field,
+                    0.0,
+                    Stroke::new(1.0, alpha(CYAN, if has_focus { 0.8 } else { 0.35 })),
+                    egui::StrokeKind::Inside,
+                );
+                if has_focus {
+                    if consume_exact_key(ui, egui::Key::Enter, egui::Modifiers::NONE) {
                         send = true;
+                        chat_ui.focus_input_next_frame = true;
+                    } else if consume_exact_key(ui, egui::Key::Escape, egui::Modifiers::NONE) {
+                        ui.memory_mut(|m| m.surrender_focus(input_id));
                     }
-                });
+                }
+                let resp = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(field.shrink(6.0)), |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("agent_chat_ops_input")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                crate::ui::widgets::text_field(ui, true, &mut chat_ui.draft, |buf, ui| {
+                                    egui::TextEdit::multiline(buf)
+                                        .id(input_id)
+                                        .frame(egui::Frame::NONE)
+                                        .text_color(TEXT)
+                                        .font(FontId::proportional(13.0))
+                                        .desired_width(ui.available_width())
+                                        .desired_rows(2)
+                                        .lock_focus(true)
+                                        .hint_text(RichText::new(aurora_i18n::tr!("agent-chat-placeholder")).color(DIM))
+                                })
+                            })
+                            .inner
+                    })
+                    .inner;
+                if chat_ui.focus_input_next_frame {
+                    resp.request_focus();
+                    chat_ui.focus_input_next_frame = false;
+                }
+                if send_button(ui, aurora_i18n::tr!("agent-chat-send"), send_rect).clicked() {
+                    send = true;
+                }
                 if let Some(err) = &chat_ui.error {
                     ui.add(egui::Label::new(RichText::new(err).size(11.5).color(PINK_SOFT)).wrap());
                 }
@@ -216,8 +216,9 @@ pub(super) fn show(
 }
 
 /// The messages, newest at the bottom; Auryn's with the pink edge.
-fn transcript(ui: &mut egui::Ui, chat: &HumanChatSnapshot) {
-    if chat.messages.is_empty() {
+fn transcript(ui: &mut egui::Ui, chat: &HumanChatSnapshot, th: &threads::Threads) {
+    let in_thread = th.open.is_some();
+    if !chat.messages.iter().any(|m| th.shows(m)) {
         ui.add(egui::Label::new(RichText::new(aurora_i18n::tr!("agent-chat-empty")).size(12.5).color(DIM)).wrap());
         return;
     }
@@ -227,7 +228,7 @@ fn transcript(ui: &mut egui::Ui, chat: &HumanChatSnapshot) {
         .stick_to_bottom(true)
         .show(ui, |ui| {
             ui.set_max_width(ui.available_width());
-            for (idx, msg) in chat.messages.iter().enumerate() {
+            for (idx, msg) in chat.messages.iter().filter(|m| th.shows(m)).enumerate() {
                 if idx > 0 {
                     ui.add_space(10.0);
                 }
@@ -251,7 +252,7 @@ fn transcript(ui: &mut egui::Ui, chat: &HumanChatSnapshot) {
                         ui.painter().galley(h.min, head, color);
                         ui.add_space(3.0);
                         ui.add(
-                            egui::Label::new(RichText::new(&msg.text).size(13.0).color(TEXT))
+                            egui::Label::new(RichText::new(shown_text(&msg.text, in_thread)).size(13.0).color(TEXT))
                                 .wrap()
                                 .selectable(true),
                         );
@@ -297,8 +298,8 @@ fn pick(ui: &mut egui::Ui, s: &str, on: bool) -> bool {
     resp.clicked()
 }
 
-fn send_button(ui: &mut egui::Ui, s: &str, size: Vec2) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+fn send_button(ui: &mut egui::Ui, s: &str, rect: Rect) -> egui::Response {
+    let resp = ui.interact(rect, egui::Id::unique("agent_chat_ops_send"), Sense::click());
     ui.painter()
         .rect_filled(rect, 0.0, alpha(PINK, if resp.hovered() { 0.32 } else { 0.18 }));
     ui.painter()
@@ -306,4 +307,51 @@ fn send_button(ui: &mut egui::Ui, s: &str, size: Vec2) -> egui::Response {
     let g = ui.painter().layout_job(hdr_job(&s.to_uppercase(), TEXT, ui.ctx(), 11.0));
     ui.painter().galley(rect.center() - g.size() / 2.0, g, TEXT);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// In a thread its tag is said once, in the bar; on All each message keeps it.
+fn shown_text(text: &str, in_thread: bool) -> &str {
+    match threads::topic_of(text) {
+        Some((_, body)) if in_thread => body,
+        _ => text,
+    }
+}
+
+/// All, then each thread newest first, with its unread count in pink.
+fn thread_tabs(ui: &mut egui::Ui, chat: &HumanChatSnapshot, th: &mut threads::Threads) {
+    let list = th.list(chat);
+    if list.is_empty() && th.open.is_none() {
+        return;
+    }
+    let mut pick_to: Option<Option<String>> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let total = th.unread_total();
+        if tab(ui, aurora_i18n::tr!("agent-chat-all"), total, th.open.is_none()) {
+            pick_to = Some(None);
+        }
+        for t in &list {
+            let name = if t == threads::GENERAL {
+                aurora_i18n::tr!("agent-chat-general").to_owned()
+            } else {
+                t.clone()
+            };
+            let n = th.unread.get(t).copied().unwrap_or(0);
+            let r = tab(ui, &name, n, th.open.as_deref() == Some(t.as_str()));
+            if r {
+                pick_to = Some(Some(t.clone()));
+            }
+        }
+    });
+    if let Some(p) = pick_to {
+        th.open = p;
+    }
+}
+
+fn tab(ui: &mut egui::Ui, s: &str, unread: usize, on: bool) -> bool {
+    let clicked = pick(ui, s, on);
+    if unread > 0 {
+        ui.label(RichText::new(unread.to_string()).size(10.5).strong().color(PINK));
+    }
+    clicked
 }

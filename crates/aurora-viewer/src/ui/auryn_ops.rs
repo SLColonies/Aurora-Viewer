@@ -212,6 +212,9 @@ pub struct OpsState {
     board_drag: Option<Rect>,
     /// The ticker's own clock: it stops while the pointer is on it.
     ticker: TickerClock,
+    /// Agent Chat replies not read yet, by topic (card title): a dot on
+    /// the card. Set by the app each frame.
+    pub chat_unread: HashMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -1310,7 +1313,9 @@ fn draw_board_body(ui: &mut egui::Ui, st: &mut OpsState, board: &Board, age: Opt
         for n in board.needs_samuel.iter().take(shown) {
             ui.add_space(8.0);
             let copied = st.copied.as_ref().is_some_and(|(id, at)| *id == n.session_id && now - at < 2.5);
+            let top = ui.cursor().top();
             need_row(ui, n, copied, now, out);
+            unread_dot(ui, top, st.chat_unread.get(&n.title).copied().unwrap_or(0));
         }
         let more = board.needs_samuel.len().saturating_sub(TOP_NEEDS);
         if more > 0 {
@@ -1365,7 +1370,10 @@ fn draw_board_body(ui: &mut egui::Ui, st: &mut OpsState, board: &Board, age: Opt
             for item in items.iter() {
                 let key = format!("{}\u{1f}{}", item.session_id, item.title);
                 let open = st.expand.rows.contains(&key);
-                if item_row(ui, item, open, out) {
+                let top = ui.cursor().top();
+                let clicked = item_row(ui, item, open, out);
+                unread_dot(ui, top, st.chat_unread.get(&item.title).copied().unwrap_or(0));
+                if clicked {
                     if open {
                         st.expand.rows.remove(&key);
                     } else {
@@ -1380,6 +1388,16 @@ fn draw_board_body(ui: &mut egui::Ui, st: &mut OpsState, board: &Board, age: Opt
 /// A row of RUNNING, WAITING or SHIPPED: its title and state; a click opens
 /// its purpose, next step and what it waits on, and a way to talk about it.
 /// Returns whether the row was clicked (open or close it).
+/// A pink dot at a card's top right: Auryn replied on its topic and Samuel
+/// has not read it in the Agent Chat yet.
+fn unread_dot(ui: &egui::Ui, top: f32, unread: usize) {
+    if unread == 0 {
+        return;
+    }
+    let right = ui.min_rect().left() + ui.available_width();
+    ui.painter().circle_filled(pos2(right - 6.0, top + 9.0), 4.5, PINK);
+}
+
 fn item_row(ui: &mut egui::Ui, item: &board::Item, open: bool, out: &mut Vec<OpsAction>) -> bool {
     let top = ui.cursor().top();
     let left = ui.min_rect().left();
@@ -1391,7 +1409,7 @@ fn item_row(ui: &mut egui::Ui, item: &board::Item, open: bool, out: &mut Vec<Ops
         x += 6.0;
     }
     let bg = ui.painter().add(egui::Shape::Noop);
-    let mut talk = false;
+    let mut talk_rect: Option<Rect> = None;
     let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_top(|ui| {
@@ -1428,7 +1446,9 @@ fn item_row(ui: &mut egui::Ui, item: &board::Item, open: bool, out: &mut Vec<Ops
                         text(ui, v, 12.5, LIST);
                     }
                     ui.add_space(8.0);
-                    talk = chip(ui, aurora_i18n::tr!("ops-talk-about"), PINK, true).clicked();
+                    let c = chip(ui, aurora_i18n::tr!("ops-talk-about"), PINK, true);
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("ops-talk-rect"), c.rect));
+                    talk_rect = Some(c.rect);
                     ui.add_space(2.0);
                 }
             });
@@ -1448,7 +1468,10 @@ fn item_row(ui: &mut egui::Ui, item: &board::Item, open: bool, out: &mut Vec<Ops
             egui::Shape::rect_filled(rect, 0.0, alpha(CYAN, if resp.hovered() { 0.08 } else { 0.04 })),
         );
     }
-    if talk {
+    // The row's click area is laid over its contents, so a click on the
+    // chip arrives as the row's: Samuel's "I click it and get nothing".
+    let on_talk = resp.clicked() && talk_rect.is_some_and(|t| resp.interact_pointer_pos().is_some_and(|p| t.contains(p)));
+    if on_talk {
         out.push(OpsAction::TalkAbout { title: item.title.clone() });
         return false;
     }
@@ -2107,6 +2130,71 @@ mod tests {
     /// for its line pushed "open in Claude" past the edge, and egui widened
     /// everything after it. The board's area is as wide as what it holds,
     /// so any row that overflows shows here.
+    /// "Talk to Auryn about this" on an open row asks for the chat on that
+    /// row's topic, and the row stays open (it closed instead, 11 Dec).
+    #[test]
+    fn talk_about_this_is_heard() {
+        let ctx = egui::Context::default();
+        let mut board = board_with(&[]);
+        board.projects = vec![board::Project {
+            name: "K".into(),
+            items: vec![board::Item {
+                session_id: "s1".into(),
+                title: "Lantern Bed".into(),
+                purpose: "Finish it".into(),
+                bucket: "running".into(),
+                ..Default::default()
+            }],
+        }];
+        let mut cfg = AurynOpsSettings {
+            brain_dir: std::env::temp_dir().join("auryn-ops-no-board").to_string_lossy().into_owned(),
+            desk_enabled: false,
+            ..Default::default()
+        };
+        let mut st = OpsState::default();
+        st.seen_needs = Some(HashSet::new());
+        st.seen_out = Some(HashSet::new());
+        st.expand.running = true;
+        st.expand.rows.insert("s1\u{1f}Lantern Bed".into());
+        st.open_board(0.0);
+        let mut frame = |events: Vec<egui::Event>, st: &mut OpsState| {
+            st.board = Some(board.clone());
+            let mut acts = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| acts = show(ui.ctx(), st, &mut cfg, true),
+            );
+            out.textures_delta.clear();
+            acts
+        };
+        for _ in 0..3 {
+            frame(vec![], &mut st);
+        }
+        let at = ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::unique("ops-talk-rect")))
+            .expect("the chip is drawn")
+            .center();
+        frame(vec![egui::Event::PointerMoved(at)], &mut st);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![press(true)], &mut st);
+        let acts = frame(vec![press(false)], &mut st);
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, OpsAction::TalkAbout { title } if title == "Lantern Bed")),
+            "no TalkAbout"
+        );
+        assert!(st.expand.rows.contains("s1\u{1f}Lantern Bed"), "the row closed instead");
+    }
+
     #[test]
     fn nothing_on_the_board_widens_it() {
         let ctx = egui::Context::default();

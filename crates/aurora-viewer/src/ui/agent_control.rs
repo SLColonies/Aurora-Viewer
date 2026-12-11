@@ -12,6 +12,7 @@
 //! beneath it.
 
 mod ops;
+pub mod threads;
 
 use super::widgets::{self, ActionKind, CountSize, NoticeKind, UnreadCount, action_button};
 use crate::theme::Palette;
@@ -47,6 +48,8 @@ pub struct AgentChatUiState {
     pub ops_rect_changed: bool,
     /// Its place while it is being moved or sized.
     ops_drag: Option<egui::Rect>,
+    /// The OPS chat's threads by topic (`threads`).
+    pub threads: threads::Threads,
 }
 
 pub enum AgentControlAction {
@@ -550,10 +553,16 @@ fn draw_agent_chat_section(
 /// Sends the draft (trimmed) to the chosen agent, or says it is too long.
 fn submit(chat_ui: &mut AgentChatUiState, out: &mut Option<AgentControlAction>) {
     let trimmed = chat_ui.draft.trim();
-    if trimmed.len() > MAX_HUMAN_CHAT_MESSAGE_BYTES {
+    // In a thread, his words go out with its tag (he never types it).
+    let thread = if chat_ui.ops_look { chat_ui.threads.open.as_deref() } else { None };
+    let outgoing = threads::outgoing(thread, trimmed);
+    if trimmed.is_empty() {
+        return;
+    }
+    if outgoing.len() > MAX_HUMAN_CHAT_MESSAGE_BYTES {
         chat_ui.error = Some(aurora_i18n::tr!("agent-chat-too-long", max = MAX_HUMAN_CHAT_MESSAGE_BYTES.to_string()).to_owned());
-    } else if !trimmed.is_empty() {
-        let text = trimmed.to_owned();
+    } else {
+        let text = outgoing;
         let target_agent = chat_ui.target_agent.clone();
         chat_ui.draft.clear();
         chat_ui.error = None;
@@ -619,8 +628,8 @@ mod tests {
     }
 
     /// The OPS look (Samuel, 11 Dec): it sits where he left it at the size
-    /// he gave it, the board's "[re: <title>] " draft goes out with what he
-    /// types after it, and Enter still sends.
+    /// he gave it; opened on a card's thread, what he types goes out with
+    /// that card's "[re: <title>] " tag; Enter still sends.
     #[test]
     fn the_ops_chat_keeps_its_place_and_sends_the_re_draft() {
         let ctx = egui::Context::default();
@@ -631,7 +640,7 @@ mod tests {
             open: true,
             ops_look: true,
             ops_rect: Some(egui::Rect::from_min_size(egui::pos2(120.0, 90.0), egui::vec2(520.0, 380.0))),
-            draft: "[re: Lantern Bed] ".into(),
+            threads: threads::Threads::opened("Lantern Bed"),
             focus_input_next_frame: true,
             ..Default::default()
         };
@@ -639,7 +648,7 @@ mod tests {
         let _ = run_frame(&ctx, &p, vec![egui::Event::Text("is it done?".into())], &view, &chat, &mut ui_state);
         let area = ctx.memory(|m| m.area_rect(egui::Id::unique("agent_chat_ops"))).expect("drawn");
         assert_eq!((area.min, area.size()), (egui::pos2(120.0, 90.0), egui::vec2(520.0, 380.0)));
-        assert_eq!(ui_state.draft, "[re: Lantern Bed] is it done?");
+        assert_eq!(ui_state.draft, "is it done?", "he never types the tag");
         let act = run_frame(
             &ctx,
             &p,

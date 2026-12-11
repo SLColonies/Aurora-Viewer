@@ -23,6 +23,8 @@ impl App {
             self.auryn_ops.desk_radar(&self.settings.auryn_ops, &nearby, ctx.input(|i| i.time));
         }
         let visible = self.windows_drawn();
+        // The cards' dots: agent replies on their topic he has not read.
+        self.auryn_ops.chat_unread = self.mcp_bridge.agent_chat_ui.threads.unread.clone();
         let mut actions = auryn_ops::show(ctx, &mut self.auryn_ops, &mut self.settings.auryn_ops, visible);
         if let Some(demo) = self.ops_demo.clone() {
             // `<state>+clean`: the other windows closed, to compare with the mockup.
@@ -93,6 +95,7 @@ impl App {
 
     fn ops_talk_to(&mut self, agent: &str) {
         self.ops_open_chat(agent);
+        self.mcp_bridge.agent_chat_ui.threads.open = None;
     }
 
     /// A need: the chat opens to Auryn with the question quoted as Auryn's.
@@ -100,12 +103,23 @@ impl App {
         let agent = self.settings.auryn_ops.agent_name.clone();
         if let Some(h) = self.mcp_bridge.server_handle.as_ref() {
             let text = aurora_i18n::tr!("ops-chat-asking", title = title.to_owned(), question = question.to_owned());
+            let text = format!("[re: {title}] {text}");
             if let Err(e) = h.human_chat.post_from_agent(&agent, &text, false) {
                 log::warn!("auryn ops: question not quoted in the agent chat: {e}");
             }
         }
         self.ops_open_chat(&agent);
-        self.mcp_bridge.agent_chat_ui.draft = format!("[re: {title}] ");
+        self.ops_open_thread(title);
+    }
+
+    /// The chat shows that card's thread; what he types goes out with its
+    /// tag, so the draft starts empty.
+    fn ops_open_thread(&mut self, title: &str) {
+        let chat = &mut self.mcp_bridge.agent_chat_ui;
+        chat.threads.open = Some(title.to_owned());
+        if chat.draft.trim_start().starts_with("[re:") {
+            chat.draft.clear();
+        }
     }
 
     /// A board row: the chat opens to the agent with "[re: <title>] "
@@ -113,7 +127,7 @@ impl App {
     fn ops_talk_about(&mut self, title: &str) {
         let agent = self.settings.auryn_ops.agent_name.clone();
         self.ops_open_chat(&agent);
-        self.mcp_bridge.agent_chat_ui.draft = format!("[re: {title}] ");
+        self.ops_open_thread(title);
     }
 
     /// "Draft IM" on a Desk player: Samuel's request goes to the agent as
