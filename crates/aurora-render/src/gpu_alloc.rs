@@ -896,6 +896,80 @@ pub fn ahead_allowance(budget: u64, usage: u64) -> u64 {
 mod tests {
     use super::*;
 
+    /// A render pipeline the device refuses: a float output into an integer
+    /// target.
+    fn refused_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("refused"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+                    .into(),
+            ),
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("refused"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Uint.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    #[test]
+    fn a_pipeline_a_worker_makes_and_the_device_refuses_reaches_the_making_scope() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("GPU device");
+        // on this thread
+        let (_, error) = scoped_error(&device, || refused_pipeline(&device));
+        assert!(error.is_some(), "refused on the making thread");
+        // on a worker started inside the scope, as pipeline_batch's
+        let (_, error) = scoped_error(&device, || {
+            let parent = enclosing();
+            std::thread::scope(|s| {
+                s.spawn(|| on_worker(&device, parent.as_deref(), || refused_pipeline(&device)))
+                    .join()
+                    .expect("worker");
+            });
+        });
+        assert!(error.is_some(), "refused on a worker");
+        // inside a scope on a thread of its own, as pipeline_fold's worker
+        let error = std::thread::scope(|s| {
+            s.spawn(|| {
+                scoped_error(&device, || {
+                    let parent = enclosing();
+                    std::thread::scope(|s| {
+                        s.spawn(|| on_worker(&device, parent.as_deref(), || refused_pipeline(&device)))
+                            .join()
+                            .expect("worker");
+                    });
+                })
+                .1
+            })
+            .join()
+            .expect("fold worker")
+        });
+        assert!(error.is_some(), "refused on a worker of the fold's thread");
+    }
+
     #[test]
     fn a_renderer_refused_at_start_is_made_again_unless_the_device_was_lost() {
         // (oom, invalid, targets refused, lost)

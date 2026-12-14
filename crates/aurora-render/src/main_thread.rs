@@ -734,6 +734,9 @@ impl Renderer {
             // (a frame rejected for a ray-tracing level never built: the
             // levels are made again, rt_levels.rs)
             crate::rt_levels::note_gpu_error(&text);
+            // (a folded pipeline the device refused: the generic ones draw,
+            // pipeline_fold.rs)
+            crate::renderer::pipeline_fold::note_gpu_error(&text);
             if matches!(e, wgpu::Error::OutOfMemory { .. }) {
                 crate::gpu_alloc::note_full();
             }
