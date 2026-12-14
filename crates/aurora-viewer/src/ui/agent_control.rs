@@ -179,7 +179,7 @@ fn draw_image_viewer(ctx: &egui::Context, p: &Palette, images: &mut ChatImages) 
     };
     let screen = ctx.content_rect().size();
     let mut close = false;
-    let modal = widgets::Modal::new(egui::Id::new("agent_chat_image_viewer")).show(ctx, |ui| {
+    let modal = widgets::Modal::new(egui::Id::unique("agent_chat_image_viewer")).show(ctx, |ui| {
         let size = fit(texture.size_vec2(), Vec2::new(screen.x * 0.9 - 36.0, screen.y * 0.9 - 80.0));
         if ui.add(egui::Image::new((texture.id(), size)).sense(egui::Sense::click())).clicked() {
             close = true;
