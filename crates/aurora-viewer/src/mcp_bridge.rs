@@ -4300,28 +4300,20 @@ impl App {
             .map_or(mine, own)
     }
 
+    /// Whether the agent may modify this prim: the rule of every MCP tool
+    /// that edits, links, unlinks or deletes in world (`modify_allowed`).
     fn check_object_modify_permission(&self, obj_idx: usize) -> Result<(), McpError> {
         let Some(obj) = self.world.objects.get(obj_idx) else {
             return Err(McpError::InvalidParams("Object not found".into()));
         };
-        if self.world.god_level < crate::world::inventory::actions::GOD_MAINTENANCE {
-            let props = self.build.props.get(&obj.full_id);
-            let owner_id = self.linkset_owner(obj_idx);
-            if owner_id.is_nil() {
-                return Err(McpError::PermissionDenied(
-                    "object ownership is unknown: fetch its root's properties first (radar_scan_objects near it, or object_contents on the root), then retry".into(),
-                ));
-            }
-            if owner_id != self.world.agent_id {
-                return Err(McpError::PermissionDenied("you do not have Modify rights on this object".into()));
-            }
-            if let Some(props) = props
-                && (props.owner_mask & perm::MODIFY) == 0
-            {
-                return Err(McpError::PermissionDenied("object lacks Modify permission".into()));
-            }
-        }
-        Ok(())
+        modify_allowed(
+            self.world.god_level >= crate::world::inventory::actions::GOD_MAINTENANCE,
+            obj.update_flags,
+            self.linkset_owner(obj_idx),
+            self.world.agent_id,
+            self.build.props.get(&obj.full_id).map(|p| p.owner_mask),
+        )
+        .map_err(McpError::PermissionDenied)
     }
 
     fn handle_mcp_prim_transform(&mut self, transforms: Vec<PrimTransformSpec>) -> Result<ViewerResponse, McpError> {
@@ -8499,6 +8491,39 @@ fn validate_import_entry_ids(imports: &crate::imports::Imports, entry_ids: &[Str
     Ok(wanted)
 }
 
+/// The MCP modify rule for one prim. The simulator's own answer comes
+/// first: the ObjectModify flag of the prim's update flags, which it sets
+/// for the owner and for whoever the owner's rights let edit (a friend's
+/// "modify my objects", a group with the rights), as
+/// LLViewerObject::permModify reads it (indra/newview/llviewerobject.cpp).
+/// Without the flag, the agent's own objects still pass while their
+/// properties allow Modify (the flag can lag behind an update); anything
+/// else is refused.
+fn modify_allowed(god: bool, update_flags: u32, owner: Uuid, agent: Uuid, owner_mask: Option<u32>) -> Result<(), String> {
+    if god || update_flags & crate::ui::context::flags::OBJECT_MODIFY != 0 {
+        return Ok(());
+    }
+    if owner.is_nil() {
+        return Err(
+            "object ownership is unknown and the simulator has not said you may modify it: fetch its root's \
+                    properties first (radar_scan_objects near it, or object_contents on the root), then retry"
+                .into(),
+        );
+    }
+    if owner != agent {
+        return Err(
+            "you do not have Modify rights on this object: it is someone else's, and the simulator has not \
+                    granted you modify rights on it (a friend's \"modify my objects\" right shows as the object's \
+                    modify flag)"
+                .into(),
+        );
+    }
+    if owner_mask.is_some_and(|mask| mask & perm::MODIFY == 0) {
+        return Err("object lacks Modify permission".into());
+    }
+    Ok(())
+}
+
 /// The rights given to a friend after `friend_set_rights`, with the rules
 /// of People › Friends (`ui::contacts::rights_after`): no online status
 /// means no map either, and the map needs the online status.
@@ -8732,6 +8757,27 @@ mod tests {
         assert!(super::debit_allowed("*", me, "Ada Lovelace", None, None));
     }
     use super::*;
+
+    #[test]
+    fn modify_follows_the_simulators_flag_then_ownership() {
+        use crate::ui::context::flags::OBJECT_MODIFY;
+        let me = Uuid::from_u128(1);
+        let friend = Uuid::from_u128(2);
+        // a friend's object the simulator lets us modify (friend rights)
+        assert!(modify_allowed(false, OBJECT_MODIFY, friend, me, Some(0)).is_ok());
+        assert!(modify_allowed(false, OBJECT_MODIFY, Uuid::nil(), me, None).is_ok());
+        // someone else's object without the flag: refused
+        let err = modify_allowed(false, 0, friend, me, Some(perm::MODIFY)).unwrap_err();
+        assert!(err.contains("Modify rights"), "{err}");
+        // unknown owner without the flag: refused, asking for the properties
+        assert!(modify_allowed(false, 0, Uuid::nil(), me, None).unwrap_err().contains("unknown"));
+        // our own object: its Modify bit decides
+        assert!(modify_allowed(false, 0, me, me, Some(perm::MODIFY)).is_ok());
+        assert!(modify_allowed(false, 0, me, me, None).is_ok());
+        assert!(modify_allowed(false, 0, me, me, Some(0)).is_err());
+        // a god passes
+        assert!(modify_allowed(true, 0, friend, me, Some(0)).is_ok());
+    }
 
     #[test]
     fn friend_rights_follow_the_friends_list_rules() {
