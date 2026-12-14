@@ -8465,6 +8465,57 @@ fn debit_allowed(spec: &str, agent_id: Uuid, own_name: &str, owner_id: Option<Uu
     })
 }
 
+/// MCP gesture_write: {trigger, replacement, steps: [{type: animation|sound|chat|wait, ...}]} -> an encoded gesture
+/// asset (LLMultiGesture v2), at most 1000 bytes as the grid takes.
+fn gesture_from_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
+    use aurora_assets::gesture::{Gesture, Step, WAIT_TIME};
+    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut g = Gesture {
+        trigger: text(spec, "trigger"),
+        replacement: text(spec, "replacement"),
+        ..Default::default()
+    };
+    for st in spec.get("steps").and_then(|s| s.as_array()).into_iter().flatten() {
+        let kind = text(st, "type");
+        let flags = st.get("flags").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
+        let asset = || {
+            st.get("asset")
+                .and_then(|a| a.as_str())
+                .and_then(|a| Uuid::parse_str(a).ok())
+                .ok_or_else(|| format!("{kind} step needs an asset UUID"))
+        };
+        g.steps.push(match kind.as_str() {
+            "animation" => Step::Animation {
+                name: text(st, "name"),
+                asset: asset()?,
+                flags,
+            },
+            "sound" => Step::Sound {
+                name: text(st, "name"),
+                asset: asset()?,
+                flags,
+            },
+            "chat" => Step::Chat {
+                text: text(st, "text"),
+                flags,
+            },
+            "wait" => Step::Wait {
+                seconds: st.get("seconds").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                flags: if flags == 0 { WAIT_TIME } else { flags },
+            },
+            other => return Err(format!("unknown step type {other:?}: animation, sound, chat, wait")),
+        });
+    }
+    if g.steps.is_empty() {
+        return Err("steps: at least one".into());
+    }
+    let data = g.encode().map_err(|e| e.to_string())?;
+    if data.len() > 1000 {
+        return Err(format!("{} bytes; the grid takes 1000 at most", data.len()));
+    }
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -8974,55 +9025,4 @@ mod tests {
         }
         assert!(matches!(bridge.check_queue_capacity_for(&req), Err(McpError::RateLimited { .. })));
     }
-}
-
-/// MCP gesture_write: {trigger, replacement, steps: [{type: animation|sound|chat|wait, ...}]} -> an encoded gesture
-/// asset (LLMultiGesture v2), at most 1000 bytes as the grid takes.
-fn gesture_from_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
-    use aurora_assets::gesture::{Gesture, Step, WAIT_TIME};
-    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let mut g = Gesture {
-        trigger: text(spec, "trigger"),
-        replacement: text(spec, "replacement"),
-        ..Default::default()
-    };
-    for st in spec.get("steps").and_then(|s| s.as_array()).into_iter().flatten() {
-        let kind = text(st, "type");
-        let flags = st.get("flags").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
-        let asset = || {
-            st.get("asset")
-                .and_then(|a| a.as_str())
-                .and_then(|a| Uuid::parse_str(a).ok())
-                .ok_or_else(|| format!("{kind} step needs an asset UUID"))
-        };
-        g.steps.push(match kind.as_str() {
-            "animation" => Step::Animation {
-                name: text(st, "name"),
-                asset: asset()?,
-                flags,
-            },
-            "sound" => Step::Sound {
-                name: text(st, "name"),
-                asset: asset()?,
-                flags,
-            },
-            "chat" => Step::Chat {
-                text: text(st, "text"),
-                flags,
-            },
-            "wait" => Step::Wait {
-                seconds: st.get("seconds").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
-                flags: if flags == 0 { WAIT_TIME } else { flags },
-            },
-            other => return Err(format!("unknown step type {other:?}: animation, sound, chat, wait")),
-        });
-    }
-    if g.steps.is_empty() {
-        return Err("steps: at least one".into());
-    }
-    let data = g.encode().map_err(|e| e.to_string())?;
-    if data.len() > 1000 {
-        return Err(format!("{} bytes; the grid takes 1000 at most", data.len()));
-    }
-    Ok(data)
 }

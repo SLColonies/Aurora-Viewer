@@ -266,7 +266,7 @@ impl App {
                             "id": p.to_string(),
                             "name": self.world.social.name_of(p),
                         })).collect::<Vec<_>>()),
-                        "active": info.map_or(true, |i| i.active && !i.closed),
+                        "active": info.is_none_or(|i| i.active && !i.closed),
                         "closed": info.is_some_and(|i| i.closed),
                         "text_muted": info.is_some_and(|i| i.text_muted),
                         "unread": s.unread,

@@ -41,9 +41,31 @@ use super::PipeDesc;
 use super::pipeline_batch::{self, Resolve as _};
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
+
+/// Pipelines the device refused, or drew with as invalid, counted from the
+/// device's error handler (main_thread.rs). On macOS (Apple M4 Max, Dec 2026)
+/// the Metal compiler service aborted on a folded set; its errors reached the
+/// device's handler and not the set's error scope, and the set then drew
+/// black every frame. Any such error drops the folded sets and stops the
+/// folding: the generic pipelines, which drew before, draw again.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Called with each error the device's handler gets.
+pub(crate) fn note_gpu_error(text: &str) {
+    if pipeline_refused(text) {
+        REFUSED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether an error says a render pipeline was refused, or drawn with though
+/// it was invalid.
+fn pipeline_refused(text: &str) -> bool {
+    text.contains("Device::create_render_pipeline") || (text.contains("RenderPipeline with") && text.contains("is invalid"))
+}
 
 /// Frames in a row a combination of switches holds before its pipelines are
 /// compiled: one that only passes (a transition, the first frames) is not
@@ -441,6 +463,8 @@ impl Recorder {
             sources: sources.map(Arc::new),
             read,
             fold: Fold::default(),
+            // (what was refused before these pipelines is not theirs)
+            refused_seen: REFUSED.load(Ordering::Relaxed),
             mode: Mode::from_env(),
             more: More::from_env(),
             prune: crate::shader_prune::Mode::from_env(),
@@ -465,6 +489,7 @@ pub(super) struct Set {
 /// `read`: the scene's module, to make the set's fragment module from.
 fn compile(device: &wgpu::Device, sources: &[Source; SLOTS], read: Option<&naga::Module>, switches: Switches) -> Option<Set> {
     let constants = switches.constants();
+    let refused_before = REFUSED.load(Ordering::Relaxed);
     let (made, error) = crate::gpu_alloc::scoped_error(device, || {
         // the fragment stages' module, for the set's constants and no
         // others; none: the generic module
@@ -480,6 +505,11 @@ fn compile(device: &wgpu::Device, sources: &[Source; SLOTS], read: Option<&naga:
     });
     if let Some(error) = error {
         log::warn!("pipeline fold: a folded pipeline was refused, the generic ones draw: {error}");
+        return None;
+    }
+    // (refused outside the scope: the device's handler counted it)
+    if REFUSED.load(Ordering::Relaxed) != refused_before {
+        log::warn!("pipeline fold: a pipeline was refused while the set was made, the generic ones draw");
         return None;
     }
     let [sky, terrain, terrain_pbr, opaque, opaque_2s, mask, mask_2s, once, once_2s] = made;
@@ -556,6 +586,16 @@ impl<P> Fold<P> {
         self.made_for(now?)
     }
 
+    /// The device refused a pipeline: no set draws any more, and none is
+    /// compiled. Whether there was anything to drop.
+    fn give_up(&mut self) -> bool {
+        let had = !self.made.is_empty() || self.pending.is_some();
+        self.made.clear();
+        self.pending = None;
+        self.refused = true;
+        had
+    }
+
     /// The set made for `now`, which becomes the most recently drawn.
     fn made_for(&mut self, now: Switches) -> Option<Arc<P>> {
         let at = self.made.iter().position(|(s, _)| *s == now)?;
@@ -602,6 +642,8 @@ pub(super) struct Folder {
     /// The scene's module read, for the sets' own fragment modules.
     read: Option<Arc<naga::Module>>,
     fold: Fold<Set>,
+    /// [`REFUSED`] when the folding was last checked.
+    refused_seen: u64,
     mode: Mode,
     more: More,
     prune: crate::shader_prune::Mode,
@@ -619,6 +661,13 @@ impl Folder {
         words: &Words,
         settled: bool,
     ) -> Option<Arc<Set>> {
+        let refused = REFUSED.load(Ordering::Relaxed);
+        if refused != self.refused_seen {
+            self.refused_seen = refused;
+            if self.fold.give_up() {
+                log::warn!("pipeline fold: the device refused a pipeline, the folded sets are dropped and the generic ones draw");
+            }
+        }
         let sources = self.sources.as_ref()?;
         let clock = SystemTime::now();
         let even = even_five(clock);
@@ -1137,6 +1186,28 @@ mod tests {
         for s in all.iter().skip(2) {
             assert!(fold.frame(Some(*s), |_| None).is_some());
         }
+    }
+
+    #[test]
+    fn a_pipeline_the_device_refused_drops_the_sets() {
+        let mut fold = Fold::<u32>::default();
+        let a = switches(1);
+        for _ in 0..HOLD_FRAMES {
+            fold.frame(Some(a), |_| made(7));
+        }
+        assert_eq!(fold.frame(Some(a), |_| panic!("made")).as_deref(), Some(&7));
+        assert!(fold.give_up());
+        for _ in 0..3 * HOLD_FRAMES {
+            assert!(fold.frame(Some(a), |_| panic!("given up")).is_none());
+        }
+        assert!(!fold.give_up(), "nothing left");
+        assert!(pipeline_refused(
+            "Validation Error\n\nCaused by:\n  In Device::create_render_pipeline, label = 'mask 2s'\n    Internal error"
+        ));
+        assert!(pipeline_refused(
+            "Validation Error\n  In a CommandEncoder, label = 'frame scene'\n    In a set_pipeline command\n      RenderPipeline with 'opaque' label is invalid"
+        ));
+        assert!(!pipeline_refused("Validation Error\n  In Queue::write_buffer"));
     }
 
     #[test]

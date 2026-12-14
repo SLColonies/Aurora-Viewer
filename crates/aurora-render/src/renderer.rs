@@ -3415,7 +3415,7 @@ mod pipeline_batch;
 use pipeline_batch::Resolve as _;
 
 #[path = "pipeline_fold.rs"]
-mod pipeline_fold;
+pub(crate) mod pipeline_fold;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObjectHighlight {

@@ -515,8 +515,8 @@ fn voice_tap() -> Option<&'static VoiceTap> {
 fn tap_voice(stereo: &[f32]) {
     if let Some(tap) = voice_tap() {
         let mut bytes = Vec::with_capacity(stereo.len());
-        for frame in stereo.chunks_exact(2) {
-            let v = ((frame[0] + frame[1]) * 0.5).clamp(-1.0, 1.0);
+        for [l, r] in stereo.as_chunks::<2>().0 {
+            let v = ((l + r) * 0.5).clamp(-1.0, 1.0);
             bytes.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
         }
         let _ = tap.socket.send_to(&bytes, tap.to);
