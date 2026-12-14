@@ -551,6 +551,11 @@ pub enum ViewerRequest {
         lock_scale: Option<bool>,
         /// clear / upload: only these importer entries (status lists their ids)
         entry_ids: Vec<String>,
+        /// `permissions` action: the next-owner rights of uploads (copy,
+        /// modify, transfer, share_group, everyone_copy); `choice` names the
+        /// upload type, all of them when absent
+        #[serde(default)]
+        permissions: Option<serde_json::Value>,
     },
     InventoryRezObject {
         item_id: Uuid,
@@ -757,6 +762,14 @@ pub enum ViewerRequest {
     },
     FriendsList {
         online_only: Option<bool>,
+    },
+    /// The rights given to a friend (People › Friends; GrantUserRights):
+    /// the ones left out keep their value
+    FriendSetRights {
+        avatar_uuid: String,
+        see_online: Option<bool>,
+        see_on_map: Option<bool>,
+        modify_objects: Option<bool>,
     },
 
     // Phase 10: Environment & EEP
@@ -1121,6 +1134,7 @@ impl ViewerRequest {
             | ViewerRequest::EconomyPayAvatar { .. }
             | ViewerRequest::EconomyPayObject { .. }
             | ViewerRequest::GroupsActivate { .. }
+            | ViewerRequest::FriendSetRights { .. }
             | ViewerRequest::EnvironmentSetTime { .. }
             | ViewerRequest::EnvironmentApplyPreset { .. }
             | ViewerRequest::VoiceSetUserVolume { .. }

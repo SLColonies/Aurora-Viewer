@@ -2371,6 +2371,7 @@ impl McpRouter {
                     .and_then(Value::as_array)
                     .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                     .unwrap_or_default();
+                let permissions = args.get("permissions").filter(|v| v.is_object()).cloned();
                 let resp = self
                     .send_to_viewer(
                         effective_lease,
@@ -2383,6 +2384,7 @@ impl McpRouter {
                             include_joint_positions,
                             lock_scale,
                             entry_ids,
+                            permissions,
                         },
                         25_000,
                     )
@@ -3023,6 +3025,36 @@ impl McpRouter {
 
                 let resp = self
                     .send_to_viewer(lease_id, ViewerRequest::GroupsActivate { group_uuid }, 5_000)
+                    .await?;
+                Ok(text_block(into_json(resp)))
+            }
+
+            "friend_set_rights" => {
+                let avatar_uuid = args
+                    .get("avatar_uuid")
+                    .or_else(|| args.get("avatar_id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| McpError::InvalidParams("missing 'avatar_uuid'".into()))?
+                    .to_string();
+                let see_online = args.get("see_online").and_then(Value::as_bool);
+                let see_on_map = args.get("see_on_map").and_then(Value::as_bool);
+                let modify_objects = args.get("modify_objects").and_then(Value::as_bool);
+                if see_online.is_none() && see_on_map.is_none() && modify_objects.is_none() {
+                    return Err(McpError::InvalidParams(
+                        "give at least one of see_online, see_on_map, modify_objects".into(),
+                    ));
+                }
+                let resp = self
+                    .send_to_viewer(
+                        lease_id,
+                        ViewerRequest::FriendSetRights {
+                            avatar_uuid,
+                            see_online,
+                            see_on_map,
+                            modify_objects,
+                        },
+                        5_000,
+                    )
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -5962,13 +5994,13 @@ fn all_tool_definitions_with_hints(destructive_hints: bool) -> Vec<ToolDefinitio
         },
         ToolDefinition {
             name: "asset_upload".into(),
-            description: "Programmatically stage local files (.glb, .dae, .png, .wav, .bvh/.anim) into Aurora's Importer without OS dialogs, request simulator upload fee quotes, or start confirmed uploads.".into(),
+            description: "Programmatically stage local files (.glb, .dae, .png, .wav, .bvh/.anim) into Aurora's Importer without OS dialogs, request simulator upload fee quotes, or start confirmed uploads. The next owner's rights of an upload are the upload permissions (the Legacy Viewer's Default Upload Permissions), not inventory.creation_permissions: status lists them per type as upload_permissions, and action permissions sets them (a mesh quoted with other permissions is quoted again).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "stage", "quote", "upload", "clear"],
+                        "enum": ["status", "stage", "quote", "upload", "clear", "permissions"],
                         "default": "status"
                     },
                     "paths": { "type": "array", "items": { "type": "string" } },
@@ -5995,6 +6027,17 @@ fn all_tool_definitions_with_hints(destructive_hints: bool) -> Vec<ToolDefinitio
                         "description": "Lock scale when joint position overrides are enabled (requires include_joint_positions)"
                     },
                     "entry_ids": { "type": "array", "items": { "type": "string" }, "description": "clear / upload / quote: only these entries (ids from status); upload deselects every other entry" },
+                    "permissions": {
+                        "type": "object",
+                        "description": "action permissions: the rights given with uploads of the type named by choice (mesh, texture, sound, animation, material; every type when choice is absent). Keys left out keep their value. Transfer stays on while copy is off, as in the Legacy Viewer.",
+                        "properties": {
+                            "copy": { "type": "boolean", "description": "next owner may copy" },
+                            "modify": { "type": "boolean", "description": "next owner may modify" },
+                            "transfer": { "type": "boolean", "description": "next owner may transfer" },
+                            "share_group": { "type": "boolean", "description": "share with the object's group" },
+                            "everyone_copy": { "type": "boolean", "description": "anyone may copy" }
+                        }
+                    },
                     "rig": {
                         "type": "object",
                         "description": "Older form of the three rigged-mesh flags above: skin = include_skin_weights, joints = include_joint_positions, lock_scale = lock_scale. The flat keys win when both are given.",
@@ -6601,6 +6644,23 @@ fn all_tool_definitions_with_hints(destructive_hints: bool) -> Vec<ToolDefinitio
                     "group_uuid": { "type": "string", "description": "UUID of the group to activate (or '00000000-0000-0000-0000-000000000000' to clear active tag)" }
                 },
                 "required": ["group_uuid"]
+            }),
+            output_schema: None,
+            annotations: None,
+            in_compact_profile: false,
+        },
+        ToolDefinition {
+            name: "friend_set_rights".into(),
+            description: "Set the rights given to a friend, as People › Friends does: see my online status, see me on the map, modify my objects (the given_* fields of friends_list). Rights left out keep their value. As in the Legacy Viewer, turning see_online off also turns see_on_map off, and turning see_on_map on also turns see_online on. Requires lease_id.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "avatar_uuid": { "type": "string", "description": "The friend's key (friends_list gives it)" },
+                    "see_online": { "type": "boolean", "description": "The friend may see when I am online" },
+                    "see_on_map": { "type": "boolean", "description": "The friend may see me on the map" },
+                    "modify_objects": { "type": "boolean", "description": "The friend may edit, delete or take my objects" }
+                },
+                "required": ["avatar_uuid"]
             }),
             output_schema: None,
             annotations: None,
@@ -7556,6 +7616,7 @@ const REQUIRES_LEASE_TOOLS: &[&str] = &[
     "economy_pay_avatar",
     "economy_pay_object",
     "groups_activate",
+    "friend_set_rights",
     "environment_set_time",
     "environment_apply_preset",
     "voice_set_user_volume",
@@ -7649,6 +7710,7 @@ const IDEMPOTENT_MUTATING_TOOLS: &[&str] = &[
     "local_mesh_open",
     "local_mesh_auto_reload",
     "groups_activate",
+    "friend_set_rights",
     "parcel_set_music",
     "parcel_set_properties",
     "environment_set_time",
@@ -8117,6 +8179,7 @@ mod tests {
             "groups_list",
             "groups_activate",
             "friends_list",
+            "friend_set_rights",
             "environment_get",
             "environment_set_time",
             "environment_apply_preset",
@@ -8645,7 +8708,7 @@ mod tests {
     #[test]
     fn every_tool_annotation_matches_requires_lease_and_dry_run_support() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 177);
+        assert_eq!(defs.len(), 178);
         for def in &defs {
             let ann = def
                 .annotations

@@ -350,7 +350,6 @@ pub fn show(
     #[cfg(test)]
     ctx.data_mut(|data| data.remove::<(egui::Rect, egui::Rect, bool)>(egui::Id::unique("import_upload_action")));
     let mut actions = Vec::new();
-    let old_permissions = prefs.clone();
     if imports.choice != Choice::Local {
         imports.choice = Choice::Bulk;
     }
@@ -378,14 +377,7 @@ pub fn show(
         }
     }
     launcher::keep_accessible(ctx, imports);
-    if prefs.permissions_for(Kind::Mesh) != old_permissions.permissions_for(Kind::Mesh) {
-        for entry in &mut imports.entries {
-            if let Some(Source::Mesh(draft)) = &mut entry.source {
-                draft.invalidate_quote();
-                entry.preview_generation += 1;
-            }
-        }
-    }
+    imports.drop_stale_mesh_quotes(prefs.permissions_for(Kind::Mesh));
     if imports.confirm {
         let choice = imports.confirm_choice.unwrap_or(imports.choice);
         imports.with_choice(choice, |imports| {
