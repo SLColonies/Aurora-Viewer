@@ -125,6 +125,10 @@ impl App {
         } else {
             30
         };
+        // a change of the upload permissions made anywhere (Upload window,
+        // Preferences, MCP) quotes the meshes again before they go up
+        self.imports
+            .drop_stale_mesh_quotes(self.settings.imports.permissions_for(aurora_net::inventory::upload::Kind::Mesh));
         for entry in &mut self.imports.entries {
             if let Some(Source::Mesh(draft)) = &mut entry.source {
                 if !self.imports.confirm

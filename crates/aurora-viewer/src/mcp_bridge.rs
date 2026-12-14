@@ -2859,17 +2859,22 @@ impl App {
                 include_joint_positions,
                 lock_scale,
                 entry_ids,
+                permissions,
             } => {
-                let resp = self.handle_mcp_asset_upload(
-                    &action,
-                    paths,
-                    choice.as_deref(),
-                    include_textures,
-                    include_skin_weights,
-                    include_joint_positions,
-                    lock_scale,
-                    entry_ids,
-                );
+                let resp = if action.trim().eq_ignore_ascii_case("permissions") {
+                    self.handle_mcp_upload_permissions(choice.as_deref(), permissions)
+                } else {
+                    self.handle_mcp_asset_upload(
+                        &action,
+                        paths,
+                        choice.as_deref(),
+                        include_textures,
+                        include_skin_weights,
+                        include_joint_positions,
+                        lock_scale,
+                        entry_ids,
+                    )
+                };
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::InventoryRezObject { item_id, position, select } => {
@@ -3193,6 +3198,15 @@ impl App {
             }
             ViewerRequest::FriendsList { online_only } => {
                 let resp = self.handle_mcp_friends_list(online_only);
+                let _ = reply_tx.send(resp);
+            }
+            ViewerRequest::FriendSetRights {
+                avatar_uuid,
+                see_online,
+                see_on_map,
+                modify_objects,
+            } => {
+                let resp = self.handle_mcp_friend_set_rights(&avatar_uuid, see_online, see_on_map, modify_objects);
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::EnvironmentGet => {
@@ -5712,6 +5726,10 @@ impl App {
                 {
                     self.apply_mesh_upload_options(&wanted, include_textures, include_skin_weights, include_joint_positions, lock_scale);
                 }
+                // a quote asked with other upload permissions than the
+                // settings hold now would send those: quote again
+                self.imports
+                    .drop_stale_mesh_quotes(self.settings.imports.permissions_for(aurora_net::inventory::upload::Kind::Mesh));
                 // the builder's rule: nothing is sent before its fee and land
                 // impact have been read
                 if let Some(e) = self.imports.entries.iter().find(|e| {
@@ -5781,7 +5799,7 @@ impl App {
             "status" => {}
             other => {
                 return Err(McpError::InvalidParams(format!(
-                    "Unknown asset_upload action '{other}'. Use status, stage, quote, upload, or clear."
+                    "Unknown asset_upload action '{other}'. Use status, stage, quote, upload, clear, or permissions."
                 )));
             }
         }
@@ -6127,6 +6145,72 @@ impl App {
 
     // ---- Phase 6: Suite 2 — Remaining 13 Legacy Viewer MCP Tools (43/43 Parity) ----
 
+    /// `asset_upload` action `permissions`: the rights uploads give, per
+    /// type, as the Upload window's permission panel sets them (the Legacy
+    /// Viewer's Default Upload Permissions, LLFloaterPermsDefault "Uploads").
+    /// A mesh quoted with other rights is quoted again by the next frame
+    /// (`Imports::drop_stale_mesh_quotes`).
+    fn handle_mcp_upload_permissions(&mut self, choice: Option<&str>, permissions: Option<Value>) -> Result<ViewerResponse, McpError> {
+        use aurora_net::inventory::upload::Kind;
+        let change: crate::imports::permissions::RowChange = match permissions {
+            Some(value) => serde_json::from_value(value).map_err(|e| {
+                McpError::InvalidParams(format!(
+                    "permissions: {e} (booleans copy, modify, transfer, share_group, everyone_copy)"
+                ))
+            })?,
+            None => Default::default(),
+        };
+        if change.is_empty() {
+            return Err(McpError::InvalidParams(
+                "permissions needs at least one of copy, modify, transfer, share_group, everyone_copy".into(),
+            ));
+        }
+        let kinds: Vec<Kind> = match choice.map(|c| c.trim().to_ascii_lowercase()) {
+            None => crate::imports::permissions::UPLOAD_KINDS.to_vec(),
+            Some(c) if c.is_empty() || c == "all" || c == "bulk" => crate::imports::permissions::UPLOAD_KINDS.to_vec(),
+            Some(c) => vec![match c.as_str() {
+                "mesh" => Kind::Mesh,
+                "texture" | "image" => Kind::Texture,
+                "sound" | "audio" => Kind::Sound,
+                "animation" | "anim" | "bvh" => Kind::Animation,
+                "material" | "pbr" => Kind::Material,
+                other => {
+                    return Err(McpError::InvalidParams(format!(
+                        "permissions: unknown upload type '{other}' (mesh, texture, sound, animation, material, or none for all)"
+                    )));
+                }
+            }],
+        };
+        for kind in kinds {
+            change.apply(&mut self.settings.imports, kind);
+        }
+        // saved by the frame's settings pass, like a change in the window
+        self.folders.settings_changed = true;
+        self.imports
+            .drop_stale_mesh_quotes(self.settings.imports.permissions_for(Kind::Mesh));
+        self.handle_mcp_mesh_upload_status()
+    }
+
+    fn upload_permissions_json(&self) -> Value {
+        use aurora_net::build::perm;
+        let mut out = serde_json::Map::new();
+        for kind in crate::imports::permissions::UPLOAD_KINDS {
+            let rights = self.settings.imports.permissions_for(kind);
+            out.insert(
+                format!("{kind:?}").to_ascii_lowercase(),
+                json!({
+                    "copy": rights.next_owner & perm::COPY != 0,
+                    "modify": rights.next_owner & perm::MODIFY != 0,
+                    "transfer": rights.next_owner & perm::TRANSFER != 0,
+                    "share_group": rights.group != 0,
+                    "everyone_copy": rights.everyone & perm::COPY != 0,
+                    "next_owner_mask": rights.next_owner,
+                }),
+            );
+        }
+        Value::Object(out)
+    }
+
     fn handle_mcp_mesh_upload_status(&self) -> Result<ViewerResponse, McpError> {
         const LEVEL_NAMES: [&str; 4] = ["lowest", "low", "medium", "high"];
         let mut entries_json = Vec::new();
@@ -6202,6 +6286,9 @@ impl App {
                 obj.insert("skin_too_many_joints".into(), json!(draft.inspector.avatar.too_many));
                 obj.insert("skin_joint_count".into(), json!(draft.inspector.avatar.joints.len()));
                 obj.insert("warnings".into(), json!(draft.scene.warnings));
+                if let Some(rights) = draft.quoted_rights.filter(|_| draft.quote.is_some()) {
+                    obj.insert("quoted_next_owner_mask".into(), json!(rights.next_owner));
+                }
                 if let Some(quote) = &draft.quote {
                     obj.insert(
                         "quote".into(),
@@ -6225,6 +6312,7 @@ impl App {
             "pending_files": self.imports.pending_files.is_some(),
             "entries_count": entries_json.len(),
             "entries": entries_json,
+            "upload_permissions": self.upload_permissions_json(),
         })))
     }
 
@@ -7897,6 +7985,41 @@ impl App {
         })))
     }
 
+    /// `friend_set_rights`: the grant People › Friends sends
+    /// (LLAvatarActions / LLAvatarTracker::changeUserRights,
+    /// indra/newview/llcallingcard.cpp), through the same path as the
+    /// list's cells: the friend's row and Invisible's bookkeeping change at
+    /// once, and the one-grant-in-flight gate of `send` applies.
+    fn handle_mcp_friend_set_rights(
+        &mut self,
+        avatar_uuid: &str,
+        see_online: Option<bool>,
+        see_on_map: Option<bool>,
+        modify_objects: Option<bool>,
+    ) -> Result<ViewerResponse, McpError> {
+        let friend = Uuid::parse_str(avatar_uuid.trim())
+            .map_err(|_| McpError::InvalidParams(format!("avatar_uuid '{avatar_uuid}' is not a key")))?;
+        let Some(current) = self.world.social.friends.iter().find(|f| f.id == friend).map(|f| f.rights_given) else {
+            return Err(McpError::InvalidParams(format!("{friend} is not on the friends list")));
+        };
+        let rights = friend_rights_after(current, see_online, see_on_map, modify_objects).map_err(McpError::InvalidParams)?;
+        if rights != current {
+            let cmd = aurora_net::NetCommand::GrantUserRights { friend, rights };
+            self.world.profile_command(&cmd);
+            self.send(cmd);
+        }
+        let given = |bit: i32| rights & bit != 0;
+        use crate::world::social::rights as bits;
+        Ok(ViewerResponse::Json(json!({
+            "avatar_uuid": friend.to_string(),
+            "changed": rights != current,
+            "rights_given": rights,
+            "given_see_online": given(bits::ONLINE_STATUS),
+            "given_see_on_map": given(bits::MAP_LOCATION),
+            "given_modify_objects": given(bits::MODIFY_OBJECTS),
+        })))
+    }
+
     // ---- Phase 10: Environment / EEP Suite ----
 
     fn handle_mcp_environment_get(&mut self) -> Result<ViewerResponse, McpError> {
@@ -8376,6 +8499,33 @@ fn validate_import_entry_ids(imports: &crate::imports::Imports, entry_ids: &[Str
     Ok(wanted)
 }
 
+/// The rights given to a friend after `friend_set_rights`, with the rules
+/// of People › Friends (`ui::contacts::rights_after`): no online status
+/// means no map either, and the map needs the online status.
+fn friend_rights_after(
+    current: i32,
+    see_online: Option<bool>,
+    see_on_map: Option<bool>,
+    modify_objects: Option<bool>,
+) -> Result<i32, String> {
+    use crate::ui::contacts::rights_after;
+    use crate::world::social::rights;
+    if see_online == Some(false) && see_on_map == Some(true) {
+        return Err("see_on_map needs see_online: they cannot be false and true together".into());
+    }
+    let mut out = current;
+    if let Some(on) = see_online {
+        out = rights_after(out, rights::ONLINE_STATUS, on);
+    }
+    if let Some(on) = see_on_map {
+        out = rights_after(out, rights::MAP_LOCATION, on);
+    }
+    if let Some(on) = modify_objects {
+        out = rights_after(out, rights::MODIFY_OBJECTS, on);
+    }
+    Ok(out)
+}
+
 /// Settings an agent may not change through `setting_set`: the login and
 /// account, updates and crash reports, the network (proxy, grids), payment
 /// confirmations, RLVa, the spam / block filters, auto-accepting inventory,
@@ -8582,6 +8732,27 @@ mod tests {
         assert!(super::debit_allowed("*", me, "Ada Lovelace", None, None));
     }
     use super::*;
+
+    #[test]
+    fn friend_rights_follow_the_friends_list_rules() {
+        use crate::world::social::rights::{MAP_LOCATION, MODIFY_OBJECTS, ONLINE_STATUS};
+        // the map brings the online status, losing the online status loses the map
+        assert_eq!(friend_rights_after(0, None, Some(true), None), Ok(ONLINE_STATUS | MAP_LOCATION));
+        assert_eq!(
+            friend_rights_after(ONLINE_STATUS | MAP_LOCATION | MODIFY_OBJECTS, Some(false), None, None),
+            Ok(MODIFY_OBJECTS)
+        );
+        // a right left out keeps its value
+        assert_eq!(
+            friend_rights_after(ONLINE_STATUS, None, None, Some(true)),
+            Ok(ONLINE_STATUS | MODIFY_OBJECTS)
+        );
+        assert_eq!(
+            friend_rights_after(ONLINE_STATUS | MODIFY_OBJECTS, None, None, Some(false)),
+            Ok(ONLINE_STATUS)
+        );
+        assert!(friend_rights_after(0, Some(false), Some(true), None).is_err());
+    }
 
     #[test]
     fn cof_mutation_queue_serializes_requests() {

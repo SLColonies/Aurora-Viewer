@@ -97,3 +97,83 @@ impl Preferences {
         }
     }
 }
+
+/// The upload types that carry their own row (a photo has none).
+pub const UPLOAD_KINDS: [Kind; 5] = [Kind::Texture, Kind::Sound, Kind::Animation, Kind::Mesh, Kind::Material];
+
+/// A change of some rights of an upload row, for MCP (`asset_upload`
+/// action `permissions`): the keys left out keep the row's value. The row
+/// written is the one the Upload window's permission panel writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct RowChange {
+    pub copy: Option<bool>,
+    pub modify: Option<bool>,
+    pub transfer: Option<bool>,
+    pub share_group: Option<bool>,
+    pub everyone_copy: Option<bool>,
+}
+
+impl RowChange {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn apply(&self, prefs: &mut Preferences, kind: Kind) {
+        let mut row = prefs.next_owner_for(kind);
+        row.copy = self.copy.unwrap_or(row.copy);
+        row.modify = self.modify.unwrap_or(row.modify);
+        row.transfer = self.transfer.unwrap_or(row.transfer);
+        // LLFloaterPermsDefault::onCommitCopy: no copy means transfer
+        if !row.copy {
+            row.transfer = true;
+        }
+        if let Some(group) = self.share_group {
+            row.share_group = Some(group);
+        }
+        if let Some(everyone) = self.everyone_copy {
+            row.everyone_copy = Some(everyone);
+        }
+        prefs.permissions_by_type.set(kind, row);
+    }
+}
+
+#[cfg(test)]
+mod row_change_tests {
+    use super::*;
+    use aurora_net::build::perm;
+
+    #[test]
+    fn a_change_sets_only_its_keys_and_only_its_row() {
+        let mut prefs = Preferences::default();
+        let before = prefs.permissions_for(Kind::Texture);
+        RowChange {
+            copy: Some(true),
+            modify: Some(true),
+            ..RowChange::default()
+        }
+        .apply(&mut prefs, Kind::Mesh);
+        let mesh = prefs.permissions_for(Kind::Mesh);
+        assert_eq!(mesh.next_owner, perm::MOVE | perm::MODIFY | perm::COPY | perm::TRANSFER);
+        assert_eq!((mesh.group, mesh.everyone), (0, 0));
+        assert_eq!(prefs.permissions_for(Kind::Texture), before);
+    }
+
+    #[test]
+    fn no_copy_keeps_transfer_and_sharing_follows() {
+        let mut prefs = Preferences::default();
+        RowChange {
+            copy: Some(false),
+            transfer: Some(false),
+            share_group: Some(true),
+            everyone_copy: Some(true),
+            ..RowChange::default()
+        }
+        .apply(&mut prefs, Kind::Sound);
+        let sound = prefs.permissions_for(Kind::Sound);
+        assert_ne!(sound.next_owner & perm::TRANSFER, 0);
+        assert_eq!(sound.next_owner & perm::COPY, 0);
+        assert_eq!(sound.group, perm::COPY | perm::MOVE | perm::MODIFY);
+        assert_eq!(sound.everyone, perm::COPY);
+        assert!(RowChange::default().is_empty());
+    }
+}

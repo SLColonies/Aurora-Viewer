@@ -140,6 +140,11 @@ pub struct Draft {
     pub prepared: Option<Arc<Prepared>>,
     pub quote: Option<aurora_net::inventory::mesh_upload::Quote>,
     pub quoted_at: Option<std::time::Instant>,
+    /// The upload permissions the quote (or the quote in flight) was asked
+    /// with: the fee request carries the masks the upload then sends
+    /// (LLMeshUploadThread::wholeModelToLLSD, indra/newview/llmeshrepository.cpp),
+    /// so a quote made with other permissions is stale.
+    pub quoted_rights: Option<Permissions>,
     pub discarded_quotes: Vec<Uuid>,
     pub pending: Option<(Uuid, u64)>,
     pub cancel: Arc<AtomicBool>,
@@ -233,6 +238,7 @@ impl Draft {
             prepared: None,
             quote: None,
             quoted_at: None,
+            quoted_rights: None,
             discarded_quotes: Vec::new(),
             pending: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -817,6 +823,7 @@ impl Imports {
         draft.inspector.clear();
         draft.upload_timeout = self.load_preferences.mesh_upload_timeout.max(1);
         draft.inspector.push(aurora_i18n::tr!("import-log-calculating"), false);
+        draft.quoted_rights = Some(rights);
         let request_id = Uuid::new_v4();
         let generation = entry.preview_generation;
         draft.pending = Some((request_id, generation));
@@ -847,6 +854,27 @@ impl Imports {
             let _ = tx.send(Worker::MeshPrepared(id, request_id, generation, result));
             wake.request_repaint();
         });
+    }
+    /// Drops every mesh quote (made or in flight) asked with other upload
+    /// permissions than `rights`, so the next upload is quoted again and
+    /// sends the permissions the settings hold now, whether they changed in
+    /// the Upload window, in Preferences, or through `setting_set` with the
+    /// window closed. Returns whether a quote was dropped.
+    pub fn drop_stale_mesh_quotes(&mut self, rights: Permissions) -> bool {
+        let mut dropped = false;
+        for entry in &mut self.entries {
+            if !matches!(entry.status, Status::Uploading)
+                && let Some(Source::Mesh(draft)) = &mut entry.source
+                && (draft.quote.is_some() || draft.pending.is_some())
+                && draft.quoted_rights != Some(rights)
+            {
+                draft.invalidate_quote();
+                draft.quoted_rights = None;
+                entry.preview_generation += 1;
+                dropped = true;
+            }
+        }
+        dropped
     }
     pub fn mesh_quoted(&mut self, request: Uuid, result: Result<aurora_net::inventory::mesh_upload::Quote, Error>) {
         for entry in &mut self.entries {

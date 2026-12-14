@@ -40,7 +40,7 @@ flowchart LR
     - *Floaters & Menus (4):* `floater_list`, `floater_open`, `ui_list_menus`, `ui_invoke_menu`.
     - *Mesh Importer & Local Mesh (5):* `local_mesh_open`, `local_mesh_status`, `local_mesh_auto_reload`, `mesh_upload_open`, `mesh_upload_status`.
     - *UI Introspection & Interaction (7):* `ui_inspect`, `ui_find`, `ui_click`, `ui_get_value`, `ui_set_text`, `ui_select`, `ui_press_key`.
-  - **121 Aurora-Native Creator & Simulation Tools (`full` / default profile):**
+  - **122 Aurora-Native Creator & Simulation Tools (`full` / default profile):**
     - *Agent & Radar (3):* `get_agent_status`, `radar_scan_avatars`, `radar_scan_objects`.
     - *Deep Perception, Raycast & Grid Directory (8):* `raycast` (camera/avatar/points OBB + avatar/terrain hit + UV/ST), `object_inspect` (full permissions, land impact, physics, media, per-face legacy + glTF PBR), `region_info`, `map_lookup`, `search_people` (directory query + UUID name resolver), `search_places` (maturity + category filters), `avatar_profile`, `media_info`.
     - *Chat & Comms (2):* `comms_read_history`, `comms_send`.
@@ -48,7 +48,7 @@ flowchart LR
     - *Navigation & Teleport (1):* `nav_move_and_teleport`.
     - *Avatar Animations (3):* `avatar_animation_play` (named emotes and custom UUIDs), `avatar_animation_stop`, `avatar_animations_list`.
     - *Economy & Account (3):* `economy_get_balance`, `economy_pay_avatar` (resident L$ transfers), `economy_pay_object` (object/tip jar/vendor L$ payments).
-    - *Social & Groups (3):* `groups_list` (memberships, roles, and active group), `groups_activate` (switch active group title/tag), `friends_list` (friend roster, online status, and permissions).
+    - *Social & Groups (4):* `groups_list` (memberships, roles, and active group), `groups_activate` (switch active group title/tag), `friends_list` (friend roster, online status, and permissions), `friend_set_rights` (the rights given to a friend: see online, see on map, modify objects; needs a lease).
     - *Land, Parcel & Estate (5):* `parcel_info` (parcel limits, flags, owner/group, ground height, and estate manager overrides), `parcel_set_music` (audio streaming update and auto-play), `parcel_set_properties` (name, desc, flags), `parcel_access_list_modify` (whitelist/blacklist updates), `parcel_eject` (avatar removal with optional ban).
     - *Environment / EEP Suite (3):* `environment_get` (sky & water inspection), `environment_set_time` (preset/time of day override with automated rollback), `environment_apply_preset` (inventory EEP asset override and reset to shared).
     - *Spatial WebRTC Voice Suite (5):* `voice_status` (connection state, channel type, ear mode, microphone level), `voice_participants_list` (residents in voice range, active speaking flags, volume levels), `voice_set_user_volume` (individual playback volume sliders), `voice_set_user_mute` (local muting), `voice_transmit` (avatar push-to-talk microphone state).
@@ -58,7 +58,7 @@ flowchart LR
     - *Vision & Viewport Capture (1):* `viewport_capture` (`color_rgb` and `depth_normalized` with Kaolin/Three.js-ready calibration).
     - *Inventory, Offers, Organization & Appearance (12):* `inventory_browse`, `inventory_rez_object`, `inventory_offers`, `inventory_offer_respond`, `give_inventory`, `inventory_delete`, `inventory_create_folder`, `inventory_move`, `inventory_rename`, `inventory_copy` (copies and inventory links), `appearance_get_worn`, `appearance_mutate` (serialized COF queue).
     - *Task Contents & Prompts (8):* `object_contents`, `object_copy_contents_to_inventory`, `object_set_permissions`, `task_item_permissions`, `task_item_remove`, `task_item_add`, `task_notecard_write`, `script_prompts` / `script_prompt_respond`.
-    - *Asset Pipeline & LiveMesh (2):* `asset_upload` (stage/quote/upload/clear with `include_textures`, `include_skin_weights`, `include_joint_positions`, `lock_scale`, and `entry_ids`, plus `viewer_call` `Aurora.Imports.set_mesh_options`), `livemesh_control` (headless streaming of LODs and textures directly into the importer).
+    - *Asset Pipeline & LiveMesh (2):* `asset_upload` (stage/quote/upload/clear/permissions with `include_textures`, `include_skin_weights`, `include_joint_positions`, `lock_scale`, and `entry_ids`, plus `viewer_call` `Aurora.Imports.set_mesh_options`; `permissions` sets the next owner's rights of uploads per type, the Legacy Viewer's Default Upload Permissions, which `status` lists as `upload_permissions`: uploads do not read `inventory.creation_permissions`, which is for objects and items made in world), `livemesh_control` (headless streaming of LODs and textures directly into the importer).
     - *Linkset Data Suite (3):* `lsd_inspect`, `lsd_mutate`, `lsd_stress_test` (128 KiB quota, HMAC passphrase protection).
     - *Object Building & Manipulation (13):* `prim_rez_new`, `prim_transform`, `prim_duplicate`, `prim_select`, `linkset_transform` (group translate, pivot rotate, clamped scale), `build_transaction` (batched up to 128 ops with preflight + rollback), `prim_set_shape`, `prim_set_sculpt` (sculpt, flexible, and point light extra params), `prim_link`, `prim_delete`, `object_take_or_derez`, `prim_set_physics_properties` (phantom, physical, temporary, collision shape types, and `animated_mesh` / `viewer_call` `Aurora.Build.set_animated_mesh` Animesh toggle), `prim_set_metadata` (name and description).
     - *Material, Media & Particle Systems (4):* `prim_set_material` (PBR/Blinn-Phong face texturing), `prim_set_gltf_material` (glTF PBR material asset + per-face PBR overrides), `prim_set_media` (MOAP per-face media parameters), `prim_set_particles` (real-time particle system generation and script injection).
@@ -69,7 +69,7 @@ flowchart LR
     - *Local Operator Chat (3):* `human_messages_read`, `human_reply`, `human_ask` (local-only two-way chat between the human at Aurora Viewer and MCP agents; no lease required; works even in `Hold` mode).
     - *Autonomous Login & Shutdown (2):* `viewer_login`, `viewer_shutdown`.
     - *Local Asset Inspection (1):* `asset_inspect_local`.
-  - Supports `AURORA_MCP_PROFILE=compact` (54 core tools) and `AURORA_MCP_PROFILE=full` (default; all 164 tools listed directly in `tools/list`), while `tools/call` dispatches all 164 tools in both profiles.
+  - Supports `AURORA_MCP_PROFILE=compact` (54 core tools) and `AURORA_MCP_PROFILE=full` (default; all 165 tools listed directly in `tools/list`), while `tools/call` dispatches all 165 tools in both profiles.
 
 - **MCP `2025-06-18` Streamable HTTP, SSE Push, Resources & Prompts (`/mcp`, `/sse`):**
   - Negotiates `"2025-06-18"` (supporting `"2025-06-18"`, `"2025-03-26"`, and `"2024-11-05"`), emits tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), `outputSchema`, and `structuredContent` on successful calls (omitted on `isError: true`).
