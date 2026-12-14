@@ -66,7 +66,7 @@ flowchart LR
     - *Task & User Notecards (2):* `notecard_read`, `notecard_write` (enforces modify/copy permissions and RLVa `@viewnote`).
     - *LSL/SLua Script Lifecycle & Static Analysis (7):* `lsl_syntax_check` (offline local LSL + SLua/Luau syntax, delimiter, state/event & `ll*` arity linter without uploading), `lsl_inspect_object_scripts`, `lsl_read_script`, `lsl_write_and_compile` (supports `compile_target`: `mono`, `lsl2`, `luau`, `lsl_luau`), `script_reset`, `script_set_running`, `lsl_listen_script_output`.
     - *Control Leases, Queue, Events & Safety Introspection (6):* `viewer_control_acquire`, `viewer_control_release`, `control_queue`, `wait_for_event`, `capabilities` (alias `whoami`), `control_audit_read`.
-    - *Local Operator Chat (3):* `human_messages_read`, `human_reply`, `human_ask` (local-only two-way chat between the human at Aurora Viewer and MCP agents; no lease required; works even in `Hold` mode).
+    - *Local Operator Chat (3):* `human_messages_read`, `human_reply`, `human_ask` (local-only two-way chat between the human at Aurora Viewer and MCP agents; no lease required; works even in `Hold` mode; `human_reply` and `human_ask` take an optional `image_path`, a local PNG/JPEG or a list of up to 4, shown under the text and opened full size on a click, and `human_messages_read` returns those paths as `images`).
     - *Autonomous Login & Shutdown (2):* `viewer_login`, `viewer_shutdown`.
     - *Local Asset Inspection (1):* `asset_inspect_local`.
   - Supports `AURORA_MCP_PROFILE=compact` (54 core tools) and `AURORA_MCP_PROFILE=full` (default; all 165 tools listed directly in `tools/list`), while `tools/call` dispatches all 165 tools in both profiles.
