@@ -2349,6 +2349,8 @@ pub struct Settings {
     pub(crate) legacy_toolbars: std::collections::HashMap<uuid::Uuid, crate::ui::toolbar::ToolbarSettings>,
     /// Volumes and toggles (Firestorm volume panel).
     pub audio: AudioSettings,
+    /// The AURYN // OPS overlay (`ui::auryn_ops`).
+    pub auryn_ops: AurynOpsSettings,
     /// Parcel media and media on a prim.
     pub media: crate::media::MediaSettings,
     /// Name tag, minimap and chat colors (Firestorm color preferences).
@@ -2626,6 +2628,88 @@ pub enum StreamTitleShow {
     Toast,
     #[default]
     Chat,
+}
+
+/// Where the AURYN // OPS badge stands.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OpsCorner {
+    /// Under the mini-map.
+    #[default]
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
+
+/// The AURYN // OPS overlay (`ui::auryn_ops`): Samuel's brain HUD.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AurynOpsSettings {
+    pub enabled: bool,
+    /// The folder of board.json and outbox/ (`~` is the home folder).
+    pub brain_dir: String,
+    pub corner: OpsCorner,
+    /// The panels' opacity, 0.3 to 1.
+    pub opacity: f32,
+    /// The two-note chime of a toast.
+    pub chime: bool,
+    /// "eyepiece:talk 1/0" on channel 717 while our voice is heard.
+    pub eyepiece_voice: bool,
+    /// The letter of Cmd+Shift+<letter> that opens the board; empty: none.
+    pub hotkey: String,
+    /// The agent the needs are asked through (its MCP owner name).
+    pub agent_name: String,
+    /// "open in Claude": a URL with `{session_id}`; empty copies the session
+    /// id instead.
+    pub session_url: String,
+    /// The Welcome Desk's PLAYERS tab (concept C, 11 Dec 2026).
+    pub desk_enabled: bool,
+    /// The Desk's HUD route on the website.
+    pub desk_url: String,
+    /// The file holding its key (made by SLColonies-Web's
+    /// docs/desk-hud-key.sh); `~` is the home folder. Never shown.
+    pub desk_key_file: String,
+    /// A toast when a Desk player is near or comes online.
+    pub desk_toasts: bool,
+    /// How near counts, in metres (tags and toasts).
+    pub desk_radar_m: f32,
+    /// Where Samuel put the board and how big (x, y, w, h); None: beside
+    /// the badge. The PLAYERS tab keeps its own.
+    pub board_rect: Option<[f32; 4]>,
+    pub players_rect: Option<[f32; 4]>,
+    /// Where the Agent Chat is in the OPS look, and how big (x, y, w, h).
+    pub chat_rect: Option<[f32; 4]>,
+}
+
+impl Default for AurynOpsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            brain_dir: "~/Developer/auryn/brain".to_owned(),
+            corner: OpsCorner::TopRight,
+            opacity: 1.0,
+            chime: true,
+            eyepiece_voice: true,
+            hotkey: "B".to_owned(),
+            agent_name: "Auryn".to_owned(),
+            session_url: String::new(),
+            desk_enabled: true,
+            desk_url: "https://slcoloniesroleplay.com/api/desk/hud".to_owned(),
+            desk_key_file: "~/.config/auryn/desk-hud-key".to_owned(),
+            desk_toasts: true,
+            desk_radar_m: 25.0,
+            board_rect: None,
+            players_rect: None,
+            chat_rect: None,
+        }
+    }
+}
+
+impl AurynOpsSettings {
+    /// The board's shortcut key (with Cmd/Ctrl+Shift), if any.
+    pub fn hotkey_key(&self) -> Option<egui::Key> {
+        egui::Key::from_name(self.hotkey.trim())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -3401,6 +3485,7 @@ impl Default for Settings {
             toolbar_previous: None,
             legacy_toolbars: Default::default(),
             audio: AudioSettings::default(),
+            auryn_ops: AurynOpsSettings::default(),
             media: Default::default(),
             colors: ColorSettings::default(),
             keybinds: Default::default(),

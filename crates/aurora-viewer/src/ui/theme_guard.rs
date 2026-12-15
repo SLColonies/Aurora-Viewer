@@ -141,6 +141,11 @@ const NO_COLOR: &[&str] = &["TRANSPARENT", "PLACEHOLDER"];
 /// (file under `src/`, rule it may break, why).
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
+        "ui/auryn_ops/look.rs",
+        COLOR,
+        "the AURYN // OPS overlay's own approved look (navy glass, cyan, magenta), kept in this one file",
+    ),
+    (
         "ui/widgets.rs",
         "egui::Window::new",
         "the shared windows themselves: Floater and bare_window wrap egui's window",
