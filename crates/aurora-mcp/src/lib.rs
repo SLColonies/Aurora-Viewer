@@ -30,7 +30,8 @@ pub use bridge::{
 };
 pub use events::{EventBus, EventFilter, KNOWN_EVENT_SOURCES, McpEvent};
 pub use human_chat::{
-    ChatAuthor, HumanChat, HumanChatMessage, HumanChatSnapshot, MAX_HUMAN_CHAT_MESSAGE_BYTES, MAX_HUMAN_CHAT_MESSAGES, UnreadInboxSummary,
+    ChatAuthor, HumanChat, HumanChatMessage, HumanChatSnapshot, MAX_HUMAN_CHAT_IMAGES, MAX_HUMAN_CHAT_MESSAGE_BYTES,
+    MAX_HUMAN_CHAT_MESSAGES, UnreadInboxSummary, validate_chat_images,
 };
 pub use lease::{ControlView, HumanMode, LeaseManager, LeaseSnapshot, QueuedAgent};
 pub use lsd::LinksetDataStore;

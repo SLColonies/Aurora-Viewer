@@ -17,6 +17,48 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_HUMAN_CHAT_MESSAGES: usize = 100;
 /// Maximum UTF-8 byte length of a single local operator or agent message.
 pub const MAX_HUMAN_CHAT_MESSAGE_BYTES: usize = 2048;
+/// Pictures one Agent Chat message may carry.
+pub const MAX_HUMAN_CHAT_IMAGES: usize = 4;
+/// The largest picture file Agent Chat shows.
+pub const MAX_HUMAN_CHAT_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Checks the pictures of an agent's Agent Chat message: at most
+/// [`MAX_HUMAN_CHAT_IMAGES`], each an absolute path to an existing PNG or
+/// JPEG file of at most [`MAX_HUMAN_CHAT_IMAGE_BYTES`]. Returns the
+/// canonical paths. The viewer only shows them to the person at this PC,
+/// so they are not limited to the asset roots of `asset_upload`.
+pub fn validate_chat_images(paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.len() > MAX_HUMAN_CHAT_IMAGES {
+        return Err(format!(
+            "image_path takes at most {MAX_HUMAN_CHAT_IMAGES} pictures ({} given)",
+            paths.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let path = std::path::Path::new(raw.trim());
+        if !path.is_absolute() {
+            return Err(format!("image_path '{raw}' must be an absolute path"));
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            return Err(format!("image_path '{raw}' must be a .png, .jpg or .jpeg file"));
+        }
+        let canonical = path.canonicalize().map_err(|e| format!("image_path '{raw}': {e}"))?;
+        let meta = std::fs::metadata(&canonical).map_err(|e| format!("image_path '{raw}': {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("image_path '{raw}' is not a file"));
+        }
+        if meta.len() > MAX_HUMAN_CHAT_IMAGE_BYTES {
+            return Err(format!(
+                "image_path '{raw}' is {} bytes, past the {MAX_HUMAN_CHAT_IMAGE_BYTES}-byte limit",
+                meta.len()
+            ));
+        }
+        out.push(canonical.to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
 /// Maximum number of per-session unread cursors retained before idle eviction.
 const MAX_TRACKED_SESSIONS: usize = 256;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(7200);
@@ -40,6 +82,12 @@ pub struct HumanChatMessage {
     pub text: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expecting_reply: bool,
+    /// Local pictures an agent shows with its message (`image_path` of
+    /// `human_reply` / `human_ask`): absolute paths, checked by
+    /// [`validate_chat_images`]. Shown under the text in Agent Chat; never
+    /// sent anywhere, like the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl HumanChatMessage {
@@ -59,6 +107,9 @@ impl HumanChatMessage {
         }
         if self.expecting_reply {
             obj["expecting_reply"] = json!(true);
+        }
+        if !self.images.is_empty() {
+            obj["images"] = json!(self.images);
         }
         if self.is_human() {
             obj["trust"] = json!("trusted_human_operator");
@@ -194,6 +245,7 @@ impl HumanChat {
             target_agent: target,
             text: trimmed.to_owned(),
             expecting_reply: false,
+            images: Vec::new(),
         };
         push_bounded(&mut inner.messages, msg.clone());
         drop(inner);
@@ -206,6 +258,18 @@ impl HumanChat {
 
     /// Post a message or question from an MCP-connected agent to the viewer UI.
     pub fn post_from_agent(&self, owner: &str, text: &str, expecting_reply: bool) -> Result<HumanChatMessage, String> {
+        self.post_from_agent_with_images(owner, text, expecting_reply, Vec::new())
+    }
+
+    /// [`Self::post_from_agent`] with pictures, already checked by
+    /// [`validate_chat_images`].
+    pub fn post_from_agent_with_images(
+        &self,
+        owner: &str,
+        text: &str,
+        expecting_reply: bool,
+        images: Vec<String>,
+    ) -> Result<HumanChatMessage, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err("message cannot be empty".into());
@@ -231,6 +295,7 @@ impl HumanChat {
             target_agent: None,
             text: trimmed.to_owned(),
             expecting_reply,
+            images,
         };
         push_bounded(&mut inner.messages, msg.clone());
         drop(inner);
@@ -441,6 +506,34 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_messages_carry_checked_images_and_read_them_back() {
+        let dir = std::env::temp_dir().join(format!("aurora-chat-images-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        std::fs::write(&png, b"not decoded here").unwrap();
+        let png = png.to_string_lossy().into_owned();
+        let ok = validate_chat_images(std::slice::from_ref(&png)).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert!(validate_chat_images(&["relative.png".into()]).is_err());
+        assert!(validate_chat_images(&[dir.join("shot.txt").to_string_lossy().into_owned()]).is_err());
+        assert!(validate_chat_images(&[dir.join("missing.png").to_string_lossy().into_owned()]).is_err());
+        assert!(validate_chat_images(&vec![png.clone(); MAX_HUMAN_CHAT_IMAGES + 1]).is_err());
+
+        let chat = HumanChat::new();
+        let msg = chat
+            .post_from_agent_with_images("builder", "The roof, from the east.", false, ok.clone())
+            .unwrap();
+        assert_eq!(msg.images, ok);
+        assert_eq!(msg.to_json()["images"], json!(ok));
+        let shown = chat.snapshot_for_ui();
+        assert_eq!(shown.messages.last().unwrap().images, ok);
+        // a message without pictures lists none
+        let plain = chat.post_from_agent("builder", "Done.", false).unwrap();
+        assert!(plain.to_json().get("images").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ring_buffer_evicts_oldest_and_enforces_size_limit() {

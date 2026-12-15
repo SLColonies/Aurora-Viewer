@@ -701,9 +701,10 @@ impl McpRouter {
                     .map(str::to_owned)
                     .or_else(|| self.leases.status().map(|s| s.owner))
                     .unwrap_or_else(|| "agent".to_owned());
+                let images = chat_image_paths(args)?;
                 let msg = self
                     .human_chat
-                    .post_from_agent(&owner, text, false)
+                    .post_from_agent_with_images(&owner, text, false, images)
                     .map_err(McpError::InvalidParams)?;
                 self.events.publish(
                     "human",
@@ -713,6 +714,7 @@ impl McpRouter {
                         "owner": owner,
                         "text": msg.text,
                         "expecting_reply": false,
+                        "images": msg.images,
                     }),
                 );
                 Ok(text_block(json!({
@@ -721,6 +723,7 @@ impl McpRouter {
                     "timestamp_ms": msg.timestamp_ms,
                     "owner": owner,
                     "text": msg.text,
+                    "images": msg.images,
                 })))
             }
 
@@ -752,8 +755,15 @@ impl McpRouter {
 
                 // Snapshot sequence before posting so a concurrent human reply is never missed.
                 let after_seq = self.events.last_seq();
+                let images = chat_image_paths(args)?;
+                if question.is_none() && !images.is_empty() {
+                    return Err(McpError::InvalidParams("image_path needs a question to show it with".into()));
+                }
                 let question_id = if let Some(q) = question {
-                    let msg = self.human_chat.post_from_agent(&owner, q, true).map_err(McpError::InvalidParams)?;
+                    let msg = self
+                        .human_chat
+                        .post_from_agent_with_images(&owner, q, true, images)
+                        .map_err(McpError::InvalidParams)?;
                     self.events.publish(
                         "human",
                         "AgentReply",
@@ -762,6 +772,7 @@ impl McpRouter {
                             "owner": owner,
                             "text": msg.text,
                             "expecting_reply": true,
+                            "images": msg.images,
                         }),
                     );
                     Some(msg.id)
@@ -4260,6 +4271,25 @@ fn extract_structured_content(content_blocks: &[Value]) -> Option<Value> {
     parsed.is_object().then_some(parsed)
 }
 
+/// `image_path` of `human_reply` / `human_ask`: one path or a list,
+/// checked by `validate_chat_images`.
+fn chat_image_paths(args: &Value) -> Result<Vec<String>, McpError> {
+    let raw: Vec<String> = match args.get("image_path").or_else(|| args.get("image_paths")) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(Value::Array(many)) => many
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| McpError::InvalidParams("image_path must be a path or a list of paths".into()))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(McpError::InvalidParams("image_path must be a path or a list of paths".into())),
+    };
+    crate::human_chat::validate_chat_images(&raw).map_err(McpError::InvalidParams)
+}
+
 fn is_mutating_tool_call(name: &str, args: &Value) -> bool {
     if REQUIRES_LEASE_TOOLS.contains(&name) || LOCAL_STATE_MUTATING_TOOLS.contains(&name) {
         return true;
@@ -4966,6 +4996,10 @@ fn all_tool_definitions_with_hints(destructive_hints: bool) -> Vec<ToolDefinitio
                 "type": "object",
                 "properties": {
                     "message": { "type": "string", "description": "Message text to show in Aurora Viewer's Agent Chat (max 2048 bytes)" },
+                    "image_path": {
+                        "description": "Optional picture(s) shown under the text in Agent Chat, scaled to the chat's width; a click opens it full size. An absolute path to a local .png/.jpg/.jpeg file, or a list of up to 4. Local only, like the text.",
+                        "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" }, "maxItems": 4 } ]
+                    },
                     "owner": { "type": "string", "description": "Optional display name for this agent (defaults to active lease owner or 'agent')" }
                 },
                 "required": ["message"]
@@ -4981,6 +5015,10 @@ fn all_tool_definitions_with_hints(destructive_hints: bool) -> Vec<ToolDefinitio
                 "type": "object",
                 "properties": {
                     "question": { "type": "string", "description": "Optional question or prompt to display to the human operator before waiting for a reply (max 2048 bytes)" },
+                    "image_path": {
+                        "description": "Optional picture(s) shown under the text in Agent Chat, scaled to the chat's width; a click opens it full size. An absolute path to a local .png/.jpg/.jpeg file, or a list of up to 4. Local only, like the text.",
+                        "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" }, "maxItems": 4 } ]
+                    },
                     "owner": { "type": "string", "description": "Optional display name for this agent (defaults to active lease owner or 'agent')" },
                     "timeout_ms": { "type": "integer", "default": 60000, "minimum": 100, "maximum": 300000 },
                     "session_id": { "type": "string" }
@@ -7899,7 +7937,8 @@ fn output_schema_for(name: &str) -> Option<Value> {
                 "id": { "type": "integer" },
                 "timestamp_ms": { "type": "integer" },
                 "owner": { "type": "string" },
-                "text": { "type": "string" }
+                "text": { "type": "string" },
+                "images": { "type": "array", "items": { "type": "string" } }
             },
             "required": ["ok", "id", "owner", "text"]
         })),

@@ -35,6 +35,180 @@ pub struct AgentChatUiState {
     /// so the user can still collapse the drawer without it snapping back open.
     pub auto_opened_for_await: bool,
     pub focus_input_next_frame: bool,
+    /// The pictures agents show with their messages (`image_path`).
+    pub images: ChatImages,
+}
+
+/// The longest side a chat picture is kept at: enough for the full-size
+/// view on a large screen, bounded in video memory.
+const IMAGE_MAX_SIDE: u32 = 2048;
+/// The tallest an inline picture is drawn in the transcript.
+const IMAGE_INLINE_MAX_HEIGHT: f32 = 220.0;
+/// The transcript's height when it holds pictures.
+const TRANSCRIPT_WITH_IMAGES_MAX_HEIGHT: f32 = 360.0;
+
+type Decoded = Result<egui::ColorImage, String>;
+
+enum ImageSlot {
+    Loading(crossbeam_channel::Receiver<Decoded>),
+    Ready(egui::TextureHandle),
+    Failed(String),
+}
+
+/// Agent Chat's pictures, by path: decoded on a background thread (never
+/// on the frame), then kept as textures while a message shows them.
+#[derive(Default)]
+pub struct ChatImages {
+    slots: std::collections::HashMap<String, ImageSlot>,
+    /// The picture open full size.
+    viewing: Option<String>,
+}
+
+impl ChatImages {
+    /// Forgets the pictures no message shows any more (Clear, or old
+    /// messages dropped from the bounded transcript).
+    fn retain_shown(&mut self, chat: &HumanChatSnapshot) {
+        let shown: std::collections::HashSet<&str> = chat.messages.iter().flat_map(|m| m.images.iter().map(String::as_str)).collect();
+        self.slots.retain(|path, _| shown.contains(path.as_str()));
+        if self.viewing.as_deref().is_some_and(|v| !shown.contains(v)) {
+            self.viewing = None;
+        }
+    }
+
+    /// The picture's texture once decoded; starts the decoding the first
+    /// time it is asked for.
+    fn get(&mut self, ctx: &egui::Context, path: &str) -> Result<Option<egui::TextureHandle>, String> {
+        let slot = self.slots.entry(path.to_owned()).or_insert_with(|| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let (file, wake) = (path.to_owned(), ctx.clone());
+            std::thread::Builder::new()
+                .name("agent-chat-image".into())
+                .spawn(move || {
+                    let _ = tx.send(decode_chat_image(std::path::Path::new(&file)));
+                    wake.request_repaint();
+                })
+                .map_or_else(|e| ImageSlot::Failed(e.to_string()), |_| ImageSlot::Loading(rx))
+        });
+        if let ImageSlot::Loading(rx) = slot
+            && let Ok(decoded) = rx.try_recv()
+        {
+            *slot = match decoded {
+                Ok(image) => ImageSlot::Ready(ctx.load_texture(format!("agent-chat:{path}"), image, egui::TextureOptions::LINEAR)),
+                Err(e) => {
+                    log::warn!("agent chat: picture {path} not shown: {e}");
+                    ImageSlot::Failed(e)
+                }
+            };
+        }
+        match slot {
+            ImageSlot::Loading(_) => Ok(None),
+            ImageSlot::Ready(texture) => Ok(Some(texture.clone())),
+            ImageSlot::Failed(e) => Err(e.clone()),
+        }
+    }
+}
+
+/// Reads a chat picture, at most `IMAGE_MAX_SIDE` on its longest side.
+fn decode_chat_image(path: &std::path::Path) -> Decoded {
+    let image = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map_err(|e| e.to_string())?;
+    let image = if image.width().max(image.height()) > IMAGE_MAX_SIDE {
+        image.resize(IMAGE_MAX_SIDE, IMAGE_MAX_SIDE, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+/// `size` scaled down (never up) to fit `max`, keeping its shape.
+fn fit(size: Vec2, max: Vec2) -> Vec2 {
+    let scale = (max.x / size.x.max(1.0)).min(max.y / size.y.max(1.0)).min(1.0);
+    size * scale
+}
+
+/// A message's pictures, under its text: as wide as the chat (never
+/// enlarged), a click opens one full size.
+fn draw_message_images(ui: &mut egui::Ui, p: &Palette, images: &mut ChatImages, paths: &[String]) {
+    for path in paths {
+        ui.add_space(4.0);
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        match images.get(ui.ctx(), path) {
+            Ok(Some(texture)) => {
+                let size = fit(texture.size_vec2(), Vec2::new(ui.available_width(), IMAGE_INLINE_MAX_HEIGHT));
+                let resp = ui
+                    .add(egui::Image::new((texture.id(), size)).sense(egui::Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::ZoomIn)
+                    .on_hover_text(aurora_i18n::tr!("agent-chat-image-open", file = name.clone()));
+                if resp.clicked() {
+                    images.viewing = Some(path.clone());
+                }
+            }
+            Ok(None) => {
+                ui.label(
+                    RichText::new(aurora_i18n::tr!("agent-chat-image-loading", file = name))
+                        .size(11.0)
+                        .color(p.muted),
+                );
+            }
+            Err(_) => {
+                ui.label(
+                    RichText::new(aurora_i18n::tr!("agent-chat-image-failed", file = name))
+                        .size(11.0)
+                        .color(p.muted),
+                );
+            }
+        }
+    }
+}
+
+/// The picture open full size, fitted to the screen.
+fn draw_image_viewer(ctx: &egui::Context, p: &Palette, images: &mut ChatImages) {
+    let Some(path) = images.viewing.clone() else {
+        return;
+    };
+    let Ok(Some(texture)) = images.get(ctx, &path) else {
+        return;
+    };
+    let screen = ctx.content_rect().size();
+    let mut close = false;
+    let modal = widgets::Modal::new(egui::Id::unique("agent_chat_image_viewer")).show(ctx, |ui| {
+        let size = fit(texture.size_vec2(), Vec2::new(screen.x * 0.9 - 36.0, screen.y * 0.9 - 80.0));
+        if ui.add(egui::Image::new((texture.id(), size)).sense(egui::Sense::click())).clicked() {
+            close = true;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            ui.label(RichText::new(name).size(12.0).color(p.muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if action_button(
+                    ui,
+                    p,
+                    "x",
+                    aurora_i18n::tr!("agent-chat-image-close"),
+                    ActionKind::Flat,
+                    CLEAR_BUTTON,
+                )
+                .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+    });
+    if close || modal.should_close() {
+        images.viewing = None;
+    }
 }
 
 pub enum AgentControlAction {
@@ -122,6 +296,9 @@ pub fn show(
             chat_ui.focus_input_next_frame = true;
         }
     }
+
+    chat_ui.images.retain_shown(chat);
+    draw_image_viewer(ctx, p, &mut chat_ui.images);
 
     let available_agents = collect_available_agents(view, chat);
     if let Some(chosen) = &chat_ui.target_agent
@@ -395,9 +572,14 @@ fn draw_agent_chat_section(
         if chat.messages.is_empty() {
             ui.add(egui::Label::new(RichText::new(aurora_i18n::tr!("agent-chat-empty")).size(11.5).color(p.muted)).wrap());
         } else {
+            let with_images = chat.messages.iter().any(|m| !m.images.is_empty());
             egui::ScrollArea::vertical()
                 .id_salt("agent_chat_transcript")
-                .max_height(TRANSCRIPT_MAX_HEIGHT)
+                .max_height(if with_images {
+                    TRANSCRIPT_WITH_IMAGES_MAX_HEIGHT
+                } else {
+                    TRANSCRIPT_MAX_HEIGHT
+                })
                 .auto_shrink([false, true])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
@@ -421,6 +603,9 @@ fn draw_agent_chat_section(
                                 .wrap()
                                 .selectable(true),
                         );
+                        if !msg.images.is_empty() {
+                            draw_message_images(ui, p, &mut chat_ui.images, &msg.images);
+                        }
                     }
                 });
         }
@@ -574,6 +759,62 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn an_agents_picture_shows_in_the_transcript_and_opens_full_size() {
+        let dir = std::env::temp_dir().join(format!("aurora-agent-chat-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roof.png");
+        // wider than the chat: drawn at the chat's width, kept at its size
+        image::RgbaImage::from_pixel(1200, 600, image::Rgba([40, 90, 160, 255]))
+            .save(&path)
+            .unwrap();
+        let path = path.to_string_lossy().into_owned();
+
+        let ctx = egui::Context::default();
+        let p = Theme::default().palette();
+        let mut chat = empty_chat();
+        chat.messages.push(aurora_mcp::HumanChatMessage {
+            id: 1,
+            timestamp_ms: 0,
+            author: ChatAuthor::Agent { owner: "builder".into() },
+            target_agent: None,
+            text: "The roof, from the east.".into(),
+            expecting_reply: false,
+            images: vec![path.clone()],
+        });
+        let mut chat_ui = AgentChatUiState {
+            open: true,
+            ..Default::default()
+        };
+        let mut texture = None;
+        for _ in 0..400 {
+            run_frame(&ctx, &p, Vec::new(), &idle_view(), &chat, &mut chat_ui);
+            if let Some(ImageSlot::Ready(t)) = chat_ui.images.slots.get(&path) {
+                texture = Some(t.size());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(texture, Some([1200, 600]), "the picture was decoded into a texture");
+        assert_eq!(
+            fit(Vec2::new(1200.0, 600.0), Vec2::new(300.0, IMAGE_INLINE_MAX_HEIGHT)),
+            Vec2::new(300.0, 150.0)
+        );
+        assert_eq!(
+            fit(Vec2::new(100.0, 50.0), Vec2::new(356.0, IMAGE_INLINE_MAX_HEIGHT)),
+            Vec2::new(100.0, 50.0)
+        );
+
+        // the full-size view, then a clear forgets the picture
+        chat_ui.images.viewing = Some(path.clone());
+        run_frame(&ctx, &p, Vec::new(), &idle_view(), &chat, &mut chat_ui);
+        assert_eq!(chat_ui.images.viewing.as_deref(), Some(path.as_str()));
+        chat.messages.clear();
+        run_frame(&ctx, &p, Vec::new(), &idle_view(), &chat, &mut chat_ui);
+        assert!(chat_ui.images.slots.is_empty() && chat_ui.images.viewing.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
