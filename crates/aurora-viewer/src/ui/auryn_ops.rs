@@ -23,8 +23,10 @@ pub mod board;
 pub mod desk;
 pub mod look;
 pub mod outbox;
+pub mod projects;
 pub mod signals;
 pub mod support;
+pub mod tracker;
 
 use self::board::{Board, Need};
 use self::look::{CYAN, DIM, LIST, PINK, PINK_SOFT, TEXT, alpha};
@@ -79,6 +81,8 @@ pub enum OpsAction {
 pub enum Tab {
     #[default]
     Board,
+    /// The tracker's projects (`projects`).
+    Projects,
     Players,
     Support,
 }
@@ -166,6 +170,7 @@ struct Toast {
 enum Feed {
     Board(Result<Board, String>, SystemTime),
     Outbox(Vec<Manifest>),
+    Tracker(Result<tracker::Tracker, String>, SystemTime),
 }
 
 struct Poller {
@@ -243,6 +248,8 @@ pub struct OpsState {
     /// Agent Chat replies not read yet, by topic (card title): a dot on
     /// the card. Set by the app each frame.
     pub chat_unread: HashMap<String, usize>,
+    /// The tracker (tracker/tracker.json) and its panel.
+    pub tracker: projects::TrackerState,
 }
 
 #[derive(Default)]
@@ -267,9 +274,11 @@ fn spawn_poller(dir: PathBuf) -> Poller {
     let flag = stop.clone();
     let board_path = dir.join("board.json");
     let out_dir = dir.join("outbox");
+    let tracker_path = dir.join("tracker").join("tracker.json");
     let spawned = std::thread::Builder::new().name("auryn-ops".into()).spawn(move || {
         let mut board_stamp = None;
         let mut out_stamp = None;
+        let mut tracker_stamp = None;
         let mut first = true;
         while !flag.load(Ordering::Relaxed) {
             let stamp = std::fs::metadata(&board_path).and_then(|m| m.modified()).ok();
@@ -279,6 +288,17 @@ fn spawn_poller(dir: PathBuf) -> Poller {
                     .map_err(|e| e.to_string())
                     .and_then(|t| Board::parse(&t).map_err(|e| e.to_string()));
                 if tx.send(Feed::Board(read, stamp.unwrap_or_else(SystemTime::now))).is_err() {
+                    return;
+                }
+            }
+            // tracker.json beside it, re-read when it changes.
+            let stamp = std::fs::metadata(&tracker_path).and_then(|m| m.modified()).ok();
+            if stamp != tracker_stamp || first {
+                tracker_stamp = stamp;
+                let read = std::fs::read_to_string(&tracker_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| tracker::Tracker::parse(&t).map_err(|e| e.to_string()));
+                if tx.send(Feed::Tracker(read, stamp.unwrap_or_else(SystemTime::now))).is_err() {
                     return;
                 }
             }
@@ -356,6 +376,10 @@ impl OpsState {
                 Feed::Outbox(list) => {
                     self.toast_outbox(&list);
                     self.outbox = list;
+                    ctx.request_repaint();
+                }
+                Feed::Tracker(read, time) => {
+                    self.tracker.take(read, time, ctx.input(|i| i.time));
                     ctx.request_repaint();
                 }
             }
@@ -628,6 +652,17 @@ impl OpsState {
     /// `board`, `more`, `counts`, `settings`, `chat` or `viewer` (the badge
     /// alone without it). Returns false until it could.
     pub fn demo(&mut self, state: &str, cfg: &AurynOpsSettings, now: f64, out: &mut Vec<OpsAction>) -> bool {
+        if state == "projects" {
+            if self.tracker.tracker.is_none() {
+                return false;
+            }
+            self.open_board(now);
+            self.tab = Tab::Projects;
+            return true;
+        }
+        if state.starts_with("project") {
+            return self.tracker.demo(state, &expand_home(&cfg.brain_dir), now);
+        }
         let Some(board) = self.board.clone() else { return false };
         if self.seen_out.is_none() {
             return false;
@@ -949,6 +984,10 @@ pub fn show(ctx: &egui::Context, st: &mut OpsState, cfg: &mut AurynOpsSettings, 
         draw_badge(ctx, st, badge, opacity, now);
         draw_toast(ctx, st, cfg, badge, opacity, now, &dir, &mut out);
     }
+    st.tracker.pending_tick(now);
+    if st.tracker.open.is_some() {
+        projects::draw_panel(ctx, st, cfg, opacity, now, &mut out);
+    }
     if st.viewer.open {
         draw_viewer(ctx, st, opacity, &dir);
     }
@@ -1189,13 +1228,18 @@ pub(crate) fn fit_rect(r: Rect, work: Rect, min: Vec2) -> Rect {
 
 /// Where the board is: where Samuel last put it (per tab), else beside
 /// the badge in its corner.
+/// The PLAYERS and SUPPORT faces are wider and keep their own place.
+fn wide(tab: Tab) -> bool {
+    matches!(tab, Tab::Players | Tab::Support)
+}
+
 fn board_rect(ctx: &egui::Context, st: &OpsState, cfg: &AurynOpsSettings, badge: Rect) -> Rect {
     let work = crate::ui::layout::work_area(ctx);
-    let saved = if st.tab != Tab::Board { cfg.players_rect } else { cfg.board_rect };
+    let saved = if wide(st.tab) { cfg.players_rect } else { cfg.board_rect };
     let r = match saved {
         Some([x, y, w, h]) => Rect::from_min_size(pos2(x, y), vec2(w, h)),
         None => {
-            let w = if st.tab != Tab::Board { PLAYERS_W } else { BOARD_W };
+            let w = if wide(st.tab) { PLAYERS_W } else { BOARD_W };
             let h = BOARD_H.min(work.height() - 8.0);
             let x = if on_right(cfg.corner) { badge.right() - w } else { badge.left() };
             let y = if on_top(cfg.corner) {
@@ -1254,11 +1298,19 @@ fn draw_board(
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     hdr(ui, "AURYN // OPS", CYAN);
+                    if tab_chip(ui, aurora_i18n::tr!("ops-tab-board"), st.tab == Tab::Board).clicked() {
+                        st.tab = Tab::Board;
+                    }
+                    if let Some(t) = &st.tracker.tracker {
+                        let label = aurora_i18n::tr!("ops-tab-projects", count = t.active().len().to_string());
+                        if tab_chip(ui, &label, st.tab == Tab::Projects).clicked() {
+                            st.tab = Tab::Projects;
+                        }
+                    } else if st.tab == Tab::Projects {
+                        st.tab = Tab::Board;
+                    }
                     if cfg.desk_enabled {
                         let players = st.desk.feed.as_ref().map_or(0, |f| f.today.len());
-                        if tab_chip(ui, aurora_i18n::tr!("ops-tab-board"), st.tab == Tab::Board).clicked() {
-                            st.tab = Tab::Board;
-                        }
                         let label = aurora_i18n::tr!("ops-tab-players", count = players.to_string());
                         if tab_chip(ui, &label, st.tab == Tab::Players).clicked() {
                             st.tab = Tab::Players;
@@ -1274,7 +1326,7 @@ fn draw_board(
                                 c.send(support::Cmd::Refresh);
                             }
                         }
-                    } else {
+                    } else if wide(st.tab) {
                         st.tab = Tab::Board;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1300,6 +1352,8 @@ fn draw_board(
                             draw_players(ui, st, now, out);
                         } else if st.tab == Tab::Support {
                             draw_support(ui, st, &expand_home(&cfg.brain_dir), out);
+                        } else if st.tab == Tab::Projects {
+                            projects::draw_list(ui, st, &expand_home(&cfg.brain_dir), now);
                         } else {
                             draw_board_body(ui, st, &board, age, now, out);
                         }
@@ -1356,7 +1410,7 @@ fn draw_board(
     }
     if settled && let Some(r) = st.board_drag.take() {
         let saved = Some([r.left(), r.top(), r.width(), r.height()]);
-        if st.tab != Tab::Board {
+        if wide(st.tab) {
             cfg.players_rect = saved;
         } else {
             cfg.board_rect = saved;

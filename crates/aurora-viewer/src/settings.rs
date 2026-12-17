@@ -2679,6 +2679,9 @@ pub struct AurynOpsSettings {
     pub players_rect: Option<[f32; 4]>,
     /// Where the Agent Chat is in the OPS look, and how big (x, y, w, h).
     pub chat_rect: Option<[f32; 4]>,
+    /// Where the panel of a tracker project is, and how big (x, y, w, h);
+    /// None: in the middle of the screen.
+    pub project_rect: Option<[f32; 4]>,
 }
 
 impl Default for AurynOpsSettings {
@@ -2701,6 +2704,7 @@ impl Default for AurynOpsSettings {
             board_rect: None,
             players_rect: None,
             chat_rect: None,
+            project_rect: None,
         }
     }
 }
