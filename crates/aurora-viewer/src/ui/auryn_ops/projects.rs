@@ -69,6 +69,10 @@ pub struct TrackerState {
     /// The last write's answer: (text, ok, when).
     status: Option<(String, bool, f64)>,
     drag: Option<Rect>,
+    /// The task or sub-task whose title is being edited, and the text.
+    renaming: Option<(String, String)>,
+    /// Focus the rename box on its first frame.
+    rename_focus: bool,
     /// Frames left that hold the page at its top: a new project or page
     /// opens at its start, whatever took focus as it was built.
     scroll_top: u8,
@@ -132,6 +136,15 @@ impl TrackerState {
                         .pending
                         .adds
                         .push((project_id.clone(), parent_task_id.clone(), title.clone(), now)),
+                    Action::RenameTask {
+                        project_id,
+                        task_id,
+                        title,
+                    } => {
+                        self.pending
+                            .renames
+                            .insert((project_id.clone(), task_id.clone()), (title.clone(), now));
+                    }
                     Action::FinishProject { project_id } => {
                         self.pending.finish.insert(project_id.clone(), (true, now));
                     }
@@ -224,6 +237,12 @@ impl TrackerState {
             "project-images" => self.page = Page::Images,
             "project-sessions" => self.page = Page::Sessions,
             "project-finish" => self.confirm_finish = true,
+            "project-rename" => {
+                if let Some(task) = t.project(&first).and_then(|p| p.tasks.iter().find(|t| !t.done)) {
+                    self.renaming = Some((task.id.clone(), task.title.clone()));
+                    self.rename_focus = true;
+                }
+            }
             // Samuel ticks the first open task: one inbox file, and the box
             // shows done (amber) until tracker.json agrees.
             "project-tick" => {
@@ -780,11 +799,18 @@ fn task_row(ui: &mut egui::Ui, t: &mut TrackerState, p: &Project, task: &Task, b
         let w = ui.available_width() - 110.0;
         ui.scope(|ui| {
             ui.set_max_width(w.max(120.0));
-            let mut rt = egui::RichText::new(&task.title).size(13.5).color(if done { DIM } else { TEXT });
-            if done {
-                rt = rt.strikethrough();
-            }
-            ui.add(egui::Label::new(rt).wrap().selectable(false));
+            title(
+                ui,
+                t,
+                p,
+                &task.id,
+                &task.title,
+                13.5,
+                if done { DIM } else { TEXT },
+                done,
+                brain,
+                now,
+            );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if link(ui, aurora_i18n::tr!("ops-tracker-add-sub"), DIM, 11.0).clicked() {
@@ -836,11 +862,7 @@ fn task_row(ui: &mut egui::Ui, t: &mut TrackerState, p: &Project, task: &Task, b
                     if tick_box(ui, d, w, 15.0).clicked() {
                         tick = Some((sub.id.clone(), !d));
                     }
-                    let mut rt = egui::RichText::new(&sub.title).size(12.5).color(if d { DIM } else { LIST });
-                    if d {
-                        rt = rt.strikethrough();
-                    }
-                    ui.add(egui::Label::new(rt).wrap().selectable(false));
+                    title(ui, t, p, &sub.id, &sub.title, 12.5, if d { DIM } else { LIST }, d, brain, now);
                 });
             }
             for (pid, parent, title, _) in &t.pending.adds {
@@ -876,6 +898,79 @@ fn task_row(ui: &mut egui::Ui, t: &mut TrackerState, p: &Project, task: &Task, b
             done,
         };
         t.send(brain, action, now, false);
+    }
+}
+
+/// A task's or a sub-task's title. A click edits it in place; Enter or
+/// Save sends `rename_task`, Escape or Cancel leaves it.
+#[allow(clippy::too_many_arguments)]
+fn title(
+    ui: &mut egui::Ui,
+    t: &mut TrackerState,
+    p: &Project,
+    id: &str,
+    file: &str,
+    size: f32,
+    color: Color32,
+    done: bool,
+    brain: &Path,
+    now: f64,
+) {
+    if t.renaming.as_ref().is_some_and(|(r, _)| r == id) {
+        let Some((_, mut buf)) = t.renaming.take() else { return };
+        let mut go = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut buf)
+                    .id(egui::Id::unique(("auryn-ops-tracker-rename", &p.id, id)))
+                    .desired_width((ui.available_width() - 150.0).max(120.0))
+                    .text_color(TEXT),
+            );
+            if std::mem::take(&mut t.rename_focus) {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            if chip(ui, aurora_i18n::tr!("ops-tracker-save"), CYAN, true).clicked() {
+                go = true;
+            }
+            if chip(ui, aurora_i18n::tr!("ops-tracker-cancel"), DIM, false).clicked() {
+                cancel = true;
+            }
+        });
+        let shown = t.pending.title(&p.id, id).unwrap_or(file);
+        if go && !buf.trim().is_empty() {
+            if buf.trim() != shown {
+                let action = Action::RenameTask {
+                    project_id: p.id.clone(),
+                    task_id: id.to_owned(),
+                    title: buf.trim().to_owned(),
+                };
+                t.send(brain, action, now, false);
+            }
+        } else if !cancel {
+            t.renaming = Some((id.to_owned(), buf));
+        }
+        return;
+    }
+    let shown = t.pending.title(&p.id, id).unwrap_or(file).to_owned();
+    let mut rt = egui::RichText::new(&shown).size(size).color(color);
+    if done {
+        rt = rt.strikethrough();
+    }
+    let r = ui
+        .add(egui::Label::new(rt).wrap().selectable(false).sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::Text)
+        .on_hover_text(aurora_i18n::tr!("ops-tracker-rename-hint"));
+    if r.clicked() {
+        t.renaming = Some((id.to_owned(), shown));
+        t.rename_focus = true;
     }
 }
 

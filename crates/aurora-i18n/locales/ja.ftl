@@ -17539,5 +17539,7 @@ ops-tracker-sessions-none = このプロジェクトのセッションはあり�
 ops-tracker-send = 送信
 ops-tracker-sent = Auryn に送信しました
 ops-tracker-write-failed = 送信できませんでした: { $error }
+ops-tracker-save = 保存
+ops-tracker-rename-hint = クリックして名前を変更
 agent-control-talk-to-it = 話しかける
 agent-control-talk-to-it-hint = エージェントチャットの宛先を、ビューアを操作中のエージェントにする

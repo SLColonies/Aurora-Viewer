@@ -170,6 +170,11 @@ pub enum Action {
     ReopenProject {
         project_id: String,
     },
+    RenameTask {
+        project_id: String,
+        task_id: String,
+        title: String,
+    },
     AddProject {
         name: String,
         goal: String,
@@ -203,6 +208,11 @@ impl Action {
             } => json!({ "action": "add_task", "project_id": project_id, "title": title, "parent_task_id": parent_task_id }),
             Action::FinishProject { project_id } => json!({ "action": "finish_project", "project_id": project_id }),
             Action::ReopenProject { project_id } => json!({ "action": "reopen_project", "project_id": project_id }),
+            Action::RenameTask {
+                project_id,
+                task_id,
+                title,
+            } => json!({ "action": "rename_task", "project_id": project_id, "task_id": task_id, "title": title }),
             Action::AddProject { name, goal } => json!({ "action": "add_project", "name": name, "goal": goal }),
             Action::Message {
                 project_id,
@@ -262,6 +272,8 @@ pub struct Pending {
     pub adds: Vec<(String, Option<String>, String, f64)>,
     /// project -> (finished, when sent).
     pub finish: HashMap<String, (bool, f64)>,
+    /// (project, task or sub-task) -> (new title, when sent).
+    pub renames: HashMap<(String, String), (String, f64)>,
 }
 
 impl Pending {
@@ -272,6 +284,9 @@ impl Pending {
         self.adds.retain(|(p, parent, title, at)| {
             now - *at < PENDING_SECONDS && !tracker.project(p).is_some_and(|p| has_title(p, parent.as_deref(), title))
         });
+        self.renames.retain(|(p, t), (title, at)| {
+            now - *at < PENDING_SECONDS && tracker.project(p).and_then(|p| task_title(p, t)) != Some(title.as_str())
+        });
         self.finish
             .retain(|p, (finished, at)| now - *at < PENDING_SECONDS && tracker.project(p).map(Project::finished) != Some(*finished));
     }
@@ -280,6 +295,11 @@ impl Pending {
     /// the file, else the file's.
     pub fn done(&self, project: &str, task: &str, file: bool) -> bool {
         self.ticks.get(&(project.to_owned(), task.to_owned())).map_or(file, |(d, _)| *d)
+    }
+
+    /// A task's title as Samuel renamed it, until the file has it.
+    pub fn title(&self, project: &str, task: &str) -> Option<&str> {
+        self.renames.get(&(project.to_owned(), task.to_owned())).map(|(t, _)| t.as_str())
     }
 
     pub fn waiting(&self, project: &str, task: &str) -> bool {
@@ -294,6 +314,17 @@ pub fn task_done(p: &Project, id: &str) -> Option<bool> {
             Some(t.done)
         } else {
             t.subtasks.iter().find(|s| s.id == id).map(|s| s.done)
+        }
+    })
+}
+
+/// A task's or a sub-task's title in the file.
+pub fn task_title<'a>(p: &'a Project, id: &str) -> Option<&'a str> {
+    p.tasks.iter().find_map(|t| {
+        if t.id == id {
+            Some(t.title.as_str())
+        } else {
+            t.subtasks.iter().find(|s| s.id == id).map(|s| s.title.as_str())
         }
     })
 }
@@ -380,6 +411,16 @@ mod tests {
             "reopen_project"
         );
         assert_eq!(Action::Focus { project_id: "a".into() }.to_json(at)["action"], "focus");
+        let rename = Action::RenameTask {
+            project_id: "a".into(),
+            task_id: "t_1.1".into(),
+            title: "Better".into(),
+        }
+        .to_json(at);
+        assert_eq!(
+            rename,
+            json!({ "action": "rename_task", "project_id": "a", "task_id": "t_1.1", "title": "Better", "at": at, "by": "samuel" })
+        );
         let add = Action::AddProject {
             name: "Bees".into(),
             goal: String::new(),
@@ -433,8 +474,12 @@ mod tests {
         assert!(pending.ticks.is_empty() && pending.adds.is_empty());
         // one the file never confirms is dropped after a minute
         pending.ticks.insert(("a".into(), "t_1.1".into()), (false, 0.0));
+        pending.renames.insert(("a".into(), "t_1.1".into()), ("Sub renamed".into(), 0.0));
+        pending.reconcile(&t, 3.0);
+        assert_eq!(pending.title("a", "t_1.1"), Some("Sub renamed"));
         pending.reconcile(&t, PENDING_SECONDS + 1.0);
         assert!(!pending.waiting("a", "t_1.1"));
+        assert_eq!(pending.title("a", "t_1.1"), None, "a rename the file never took is dropped");
         assert!(pending.done("a", "t_1.1", true));
     }
 }

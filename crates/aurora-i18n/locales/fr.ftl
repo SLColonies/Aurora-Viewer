@@ -17757,5 +17757,7 @@ ops-tracker-sessions-none = Aucune session ne travaille sur ce projet.
 ops-tracker-send = Envoyer
 ops-tracker-sent = Envoyé à Auryn
 ops-tracker-write-failed = Non envoyé : { $error }
+ops-tracker-save = Enregistrer
+ops-tracker-rename-hint = Cliquer pour renommer
 agent-control-talk-to-it = Lui parler
 agent-control-talk-to-it-hint = Adresser la discussion agent à l'agent qui tient le viewer
