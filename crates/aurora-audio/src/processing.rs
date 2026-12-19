@@ -13,10 +13,11 @@
 //! Settings follow LLWebRTCImpl::setAudioConfig (indra/llwebrtc/llwebrtc.cpp):
 //! AEC3, high-pass, AGC2 adaptive digital and four noise suppression strengths.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Weak};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
+use parking_lot::Mutex;
 use sonora::config::{AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
@@ -50,6 +51,8 @@ struct ReferenceInner {
     tx: Sender<[f32; BLOCK * 2]>,
     rx: Receiver<[f32; BLOCK * 2]>,
     delay_ms: AtomicI32,
+    /// Second captures' own copies of the playback ([`EchoReference::listener`]).
+    listeners: Mutex<Vec<Weak<ReferenceInner>>>,
 }
 
 impl Default for EchoReference {
@@ -59,6 +62,7 @@ impl Default for EchoReference {
             tx,
             rx,
             delay_ms: AtomicI32::new(0),
+            listeners: Mutex::new(Vec::new()),
         }))
     }
 }
@@ -72,10 +76,35 @@ impl EchoReference {
         self.0.delay_ms.store(ms.clamp(0, 500), Ordering::Relaxed);
     }
 
+    /// A reference of its own for a second microphone capture (Agent Chat
+    /// dictation beside voice): the same playback and delay, on its own
+    /// queue, so neither capture's echo canceller takes the other's blocks.
+    /// It is fed while it is kept; dropping it ends the copies.
+    pub fn listener(&self) -> Self {
+        let own = Self::default();
+        own.0.delay_ms.store(self.0.delay_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        let mut listeners = self.0.listeners.lock();
+        listeners.retain(|l| l.strong_count() > 0);
+        listeners.push(Arc::downgrade(&own.0));
+        own
+    }
+
     fn push(&self, block: [f32; BLOCK * 2]) {
-        if let Err(crossbeam_channel::TrySendError::Full(block)) = self.0.tx.try_send(block) {
-            let _ = self.0.rx.try_recv();
-            let _ = self.0.tx.try_send(block);
+        Self::push_into(&self.0, block);
+        // the audio callback never waits: a listener being added misses a block
+        if let Some(listeners) = self.0.listeners.try_lock() {
+            let delay = self.0.delay_ms.load(Ordering::Relaxed);
+            for l in listeners.iter().filter_map(Weak::upgrade) {
+                l.delay_ms.store(delay, Ordering::Relaxed);
+                Self::push_into(&l, block);
+            }
+        }
+    }
+
+    fn push_into(inner: &ReferenceInner, block: [f32; BLOCK * 2]) {
+        if let Err(crossbeam_channel::TrySendError::Full(block)) = inner.tx.try_send(block) {
+            let _ = inner.rx.try_recv();
+            let _ = inner.tx.try_send(block);
         }
     }
 }
@@ -324,6 +353,27 @@ mod tests {
             assert!(e < energies[0] * 0.5, "noise energies: {energies:?}");
         }
         assert!(energies[4] < energies[1], "noise energies: {energies:?}");
+    }
+
+    #[test]
+    fn a_listener_gets_every_block_without_taking_the_first_captures() {
+        let r = EchoReference::default();
+        r.delay(60);
+        let listener = r.listener();
+        let mut tap = RenderTap::new(r.clone());
+        for i in 0..5 {
+            tap.write(&[i as f32; BLOCK * 2]);
+        }
+        let main: Vec<f32> = r.0.rx.try_iter().map(|b| b[0]).collect();
+        let own: Vec<f32> = listener.0.rx.try_iter().map(|b| b[0]).collect();
+        assert_eq!(main, [0.0, 1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(own, main);
+        assert_eq!(listener.0.delay_ms.load(Ordering::Relaxed), 60);
+        assert!(!listener.same(&r));
+        drop(listener);
+        tap.write(&[9.0; BLOCK * 2]);
+        assert!(r.0.listeners.lock().iter().all(|l| l.strong_count() == 0));
+        assert_eq!(r.0.rx.try_iter().count(), 1);
     }
 
     #[test]

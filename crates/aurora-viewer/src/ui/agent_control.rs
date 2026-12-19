@@ -24,6 +24,8 @@ const BUTTON: Vec2 = Vec2::new(104.0, 28.0);
 const SEND_BUTTON: Vec2 = Vec2::new(82.0, 26.0);
 const CLEAR_BUTTON: Vec2 = Vec2::new(70.0, 22.0);
 const PILL_BUTTON: Vec2 = Vec2::new(86.0, 24.0);
+/// The microphone button beside Send (dictation).
+const MIC_BUTTON: f32 = 26.0;
 const TRANSCRIPT_MAX_HEIGHT: f32 = 180.0;
 const INPUT_MAX_HEIGHT: f32 = 72.0;
 const TOGGLE_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") { "Cmd+Shift+O" } else { "Ctrl+Shift+O" };
@@ -52,6 +54,12 @@ pub struct AgentChatUiState {
     ops_drag: Option<egui::Rect>,
     /// The OPS chat's threads by topic (`threads`).
     pub threads: threads::Threads,
+    /// Dictation's state for the microphone button (`crate::dictation`),
+    /// set by the app each frame.
+    pub dictation: crate::dictation::DictationView,
+    /// A dictated draft to send at once (`dictation.auto_send`): the app
+    /// sends it with [`take_draft`] after the frame.
+    pub send_now: bool,
 }
 
 /// The longest side a chat picture is kept at: enough for the full-size
@@ -240,6 +248,51 @@ pub enum AgentControlAction {
     /// "Talk to it": the chat addressed to the agent holding the viewer.
     TalkTo(String),
     ClearChat,
+    /// The microphone button: start dictating, or stop and transcribe.
+    Dictate,
+}
+
+/// The tip of the microphone button.
+fn dictation_tip(d: &crate::dictation::DictationView) -> String {
+    use crate::dictation::Phase;
+    match d.phase {
+        Phase::Recording => aurora_i18n::tr!("dictation-recording-hint").to_owned(),
+        _ if d.hotkey.is_empty() => aurora_i18n::tr!("dictation-button-no-key").to_owned(),
+        _ => aurora_i18n::tr!("dictation-button", key = d.hotkey.clone()).to_owned(),
+    }
+}
+
+/// The line under the input while dictating: how long, how loud, or that it
+/// is being written down; else the last dictation error. None: nothing.
+fn dictation_status(d: &crate::dictation::DictationView) -> Option<(String, bool)> {
+    use crate::dictation::Phase;
+    if !d.enabled {
+        return None;
+    }
+    match d.phase {
+        Phase::Recording => Some((
+            aurora_i18n::tr!("dictation-recording", secs = format!("{:.0}", d.secs.floor())).to_owned(),
+            false,
+        )),
+        Phase::Transcribing => Some((aurora_i18n::tr!("dictation-transcribing").to_owned(), false)),
+        Phase::Idle => d.error.clone().map(|e| (e, true)),
+    }
+}
+
+/// A level bar for the recording, `width` wide.
+fn dictation_meter(ui: &mut egui::Ui, level: f32, width: f32, color: egui::Color32, track: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 4.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, track);
+    let mut fill = rect;
+    fill.set_width(rect.width() * level.clamp(0.0, 1.0));
+    ui.painter().rect_filled(fill, 2.0, color);
+}
+
+/// The draft, sent as the Send button would (a dictation sent at once).
+pub fn take_draft(chat_ui: &mut AgentChatUiState) -> Option<AgentControlAction> {
+    let mut out = None;
+    submit(chat_ui, &mut out);
+    out
 }
 
 fn minutes(secs: u64) -> String {
@@ -675,8 +728,10 @@ fn draw_agent_chat_section(
     }
 
     let mut submit = false;
+    let dictation = chat_ui.dictation.enabled;
     ui.horizontal(|ui| {
-        let input_w = (WIDTH - SEND_BUTTON.x - 8.0).max(120.0);
+        let mic_w = if dictation { MIC_BUTTON + 6.0 } else { 0.0 };
+        let input_w = (WIDTH - SEND_BUTTON.x - 8.0 - mic_w).max(120.0);
         let input_id = ui.make_persistent_id("agent_chat_input");
         let has_focus = ui.memory(|m| m.has_focus(input_id));
         if has_focus {
@@ -711,6 +766,13 @@ fn draw_agent_chat_section(
             resp.request_focus();
             chat_ui.focus_input_next_frame = false;
         }
+        if dictation {
+            let recording = chat_ui.dictation.phase == crate::dictation::Phase::Recording;
+            let icon = "microphone-filled";
+            if widgets::icon_toggle_sized(ui, p, icon, &dictation_tip(&chat_ui.dictation), recording, MIC_BUTTON) {
+                *out = Some(AgentControlAction::Dictate);
+            }
+        }
         if action_button(
             ui,
             p,
@@ -727,6 +789,16 @@ fn draw_agent_chat_section(
 
     if submit {
         self::submit(chat_ui, out);
+    }
+
+    if let Some((line, is_error)) = dictation_status(&chat_ui.dictation) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(line).size(11.5).color(if is_error { p.danger } else { p.muted }));
+            if chat_ui.dictation.phase == crate::dictation::Phase::Recording {
+                dictation_meter(ui, chat_ui.dictation.level, 90.0, p.teal, p.field);
+            }
+        });
     }
 
     if let Some(err) = &chat_ui.error {
@@ -849,6 +921,60 @@ mod tests {
         );
         assert!(ui_state.draft.is_empty());
         assert!(!ui_state.ops_rect_changed, "nothing moved it");
+    }
+
+    /// Dictation in the OPS look: the microphone under Send starts it, the
+    /// line under the input counts while it records, and a dictated draft
+    /// sent at once goes out with the thread's tag like a typed one.
+    #[test]
+    fn the_ops_chat_microphone_dictates_and_a_dictated_draft_sends() {
+        let ctx = egui::Context::default();
+        let p = Theme::default().palette();
+        let view = idle_view();
+        let chat = empty_chat();
+        let mut ui_state = AgentChatUiState {
+            open: true,
+            ops_look: true,
+            ops_rect: Some(egui::Rect::from_min_size(egui::pos2(120.0, 90.0), egui::vec2(520.0, 380.0))),
+            threads: threads::Threads::opened("Lantern Bed"),
+            dictation: crate::dictation::DictationView {
+                enabled: true,
+                hotkey: "Right Option".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = run_frame(&ctx, &p, vec![], &view, &chat, &mut ui_state);
+        let mic = ctx
+            .read_response(egui::Id::unique("agent_chat_ops_mic"))
+            .expect("the microphone is drawn")
+            .rect;
+        let at = mic.center();
+        let _ = run_frame(&ctx, &p, vec![egui::Event::PointerMoved(at)], &view, &chat, &mut ui_state);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(&ctx, &p, vec![press(true)], &view, &chat, &mut ui_state);
+        let act = run_frame(&ctx, &p, vec![press(false)], &view, &chat, &mut ui_state);
+        assert!(matches!(act, Some(AgentControlAction::Dictate)));
+
+        ui_state.dictation.phase = crate::dictation::Phase::Recording;
+        ui_state.dictation.secs = 3.4;
+        assert_eq!(dictation_status(&ui_state.dictation).map(|(_, e)| e), Some(false));
+        let _ = run_frame(&ctx, &p, vec![], &view, &chat, &mut ui_state);
+
+        ui_state.dictation.phase = crate::dictation::Phase::Idle;
+        ui_state.draft = "is the hen house done".into();
+        let act = take_draft(&mut ui_state);
+        assert!(matches!(act, Some(AgentControlAction::SendMessage { ref text, .. }) if text == "[re: Lantern Bed] is the hen house done"));
+        assert!(ui_state.draft.is_empty());
+
+        ui_state.dictation.enabled = false;
+        ui_state.dictation.error = Some("no microphone".into());
+        assert!(dictation_status(&ui_state.dictation).is_none(), "off: nothing shown");
     }
 
     /// A place off the screen (a smaller display since) comes back on it.
