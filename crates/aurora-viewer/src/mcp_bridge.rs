@@ -310,6 +310,8 @@ struct McpWalk {
 /// Main-thread state for the Model Context Protocol (MCP) bridge.
 #[derive(Default)]
 pub struct McpBridge {
+    /// Agent Chat dictation (`crate::dictation`).
+    pub(crate) dictation: crate::dictation::Dictation,
     /// The MCP camera holds the free camera (set_free_view): release and the
     /// lease's rollback end it rather than leave the view parked.
     camera_free: bool,
@@ -5147,6 +5149,128 @@ impl App {
     /// The agents' control bar & local Agent Chat drawer: who has the viewer,
     /// Allow / Not now / Take back, sharing mode, and local human <-> MCP agent chat
     /// (`ui/agent_control.rs`).
+    /// Agent Chat dictation, each frame: a finished transcription goes into
+    /// the chat's input (and is sent with `dictation.auto_send`), and the
+    /// microphone button is told what to show.
+    fn dictation_frame(&mut self, ctx: &egui::Context) {
+        let settings = &self.settings.dictation;
+        let config = settings.engine();
+        let was_recording = self.mcp_bridge.dictation.recording();
+        let text = self.mcp_bridge.dictation.poll(&config);
+        if was_recording && !self.mcp_bridge.dictation.recording() {
+            // stopped at its longest: voice may speak again
+            self.voice.set_transmit(self.talking());
+        }
+        let chat = &mut self.mcp_bridge.agent_chat_ui;
+        if let Some(text) = text {
+            if !chat.draft.is_empty() && !chat.draft.ends_with(char::is_whitespace) {
+                chat.draft.push(' ');
+            }
+            chat.draft.push_str(&text);
+            chat.open = true;
+            chat.focus_input_next_frame = true;
+            chat.send_now = settings.auto_send;
+            ctx.request_repaint();
+        }
+        chat.dictation = self
+            .mcp_bridge
+            .dictation
+            .view(settings.enabled, &crate::dictation::hotkey_label(settings.hotkey.trim()));
+        if chat.dictation.phase != crate::dictation::Phase::Idle {
+            // the seconds, the meter and the result arrive without input
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    }
+
+    /// The microphone button: start, or stop and transcribe.
+    pub(crate) fn dictation_toggle(&mut self) {
+        if self.mcp_bridge.dictation.recording() {
+            self.dictation_stop(false);
+        } else {
+            self.dictation_start();
+        }
+    }
+
+    pub(crate) fn dictation_start(&mut self) {
+        if !self.settings.dictation.enabled || self.mcp_bridge.server_handle.is_none() {
+            return;
+        }
+        let audio = &self.settings.audio;
+        let source = crate::dictation::MicSource {
+            device: (!audio.input_device.is_empty()).then(|| audio.input_device.clone()),
+            processing: audio.mic_processing(),
+            reference: self.audio_engine.as_ref().map(aurora_audio::AudioEngine::echo_reference),
+            gain: audio.mic_gain,
+        };
+        let config = self.settings.dictation.engine();
+        if self.mcp_bridge.dictation.start(source, &config) {
+            // nothing said for the chat reaches voice
+            self.voice.set_transmit(self.talking());
+            let chat = &mut self.mcp_bridge.agent_chat_ui;
+            chat.open = true;
+            chat.focus_input_next_frame = true;
+        }
+        self.egui_ctx.request_repaint();
+    }
+
+    /// Stops recording: transcribed, or thrown away (`cancel`).
+    pub(crate) fn dictation_stop(&mut self, cancel: bool) {
+        if cancel {
+            self.mcp_bridge.dictation.cancel();
+        } else {
+            let config = self.settings.dictation.engine();
+            self.mcp_bridge.dictation.stop(&config);
+        }
+        self.voice.set_transmit(self.talking());
+        self.egui_ctx.request_repaint();
+    }
+
+    /// The dictation hotkey, from the window's raw key events, before egui
+    /// and the shortcuts (it works while typing in the chat). A modifier
+    /// key (the default, Right Option) goes on to them too; another key is
+    /// kept. True when the event is used up.
+    pub(crate) fn dictation_key_event(&mut self, event: &winit::event::WindowEvent) -> bool {
+        use winit::event::{ElementState, WindowEvent};
+        use winit::keyboard::PhysicalKey;
+        match event {
+            WindowEvent::KeyboardInput { event: ke, .. } => {
+                let PhysicalKey::Code(code) = ke.physical_key else {
+                    return false;
+                };
+                let settings = &self.settings.dictation;
+                if !settings.enabled || self.mcp_bridge.server_handle.is_none() {
+                    return false;
+                }
+                let name = format!("{code:?}");
+                let hotkey = settings.hotkey.trim().to_owned();
+                let pressed = ke.state == ElementState::Pressed;
+                let action = self.mcp_bridge.dictation.hotkey(&name, pressed, ke.repeat, &hotkey, settings.hold);
+                match action {
+                    crate::dictation::HotkeyAction::Start => self.dictation_start(),
+                    crate::dictation::HotkeyAction::Stop => self.dictation_stop(false),
+                    crate::dictation::HotkeyAction::Cancel => self.dictation_stop(true),
+                    crate::dictation::HotkeyAction::None => {}
+                }
+                name == hotkey && !crate::dictation::is_modifier(&name)
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => {
+                self.mcp_bridge.dictation.pointer_pressed();
+                false
+            }
+            WindowEvent::Focused(false) => {
+                if self.mcp_bridge.dictation.recording() && self.settings.dictation.hold {
+                    self.mcp_bridge.dictation.focus_lost();
+                    self.voice.set_transmit(self.talking());
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn draw_agent_control(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
         let Some(h) = self.mcp_bridge.server_handle.as_ref() else {
             return;
@@ -5204,7 +5328,8 @@ impl App {
                     .map(|[x, y, w, h]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
             }
         }
-        let action = crate::ui::agent_control::show(
+        self.dictation_frame(ctx);
+        let mut action = crate::ui::agent_control::show(
             ctx,
             p,
             &view,
@@ -5212,6 +5337,13 @@ impl App {
             &chat_snapshot,
             &mut self.mcp_bridge.agent_chat_ui,
         );
+        if matches!(action, Some(crate::ui::agent_control::AgentControlAction::Dictate)) {
+            self.dictation_toggle();
+            action = None;
+        }
+        if std::mem::take(&mut self.mcp_bridge.agent_chat_ui.send_now) && action.is_none() {
+            action = crate::ui::agent_control::take_draft(&mut self.mcp_bridge.agent_chat_ui);
+        }
         if std::mem::take(&mut self.mcp_bridge.agent_chat_ui.ops_rect_changed)
             && let Some(r) = self.mcp_bridge.agent_chat_ui.ops_rect
         {
@@ -5278,6 +5410,7 @@ impl App {
             Some(crate::ui::agent_control::AgentControlAction::ClearChat) => {
                 human_chat.clear();
             }
+            Some(crate::ui::agent_control::AgentControlAction::Dictate) => {}
             None => {}
         }
     }
