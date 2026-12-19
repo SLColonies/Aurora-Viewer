@@ -768,7 +768,7 @@ fn draw_agent_chat_section(
         }
         if dictation {
             let recording = chat_ui.dictation.phase == crate::dictation::Phase::Recording;
-            let icon = if recording { "microphone-filled" } else { "microphone" };
+            let icon = "microphone-filled";
             if widgets::icon_toggle_sized(ui, p, icon, &dictation_tip(&chat_ui.dictation), recording, MIC_BUTTON) {
                 *out = Some(AgentControlAction::Dictate);
             }

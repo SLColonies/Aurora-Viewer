@@ -22,8 +22,11 @@ use egui::{FontId, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
 pub(super) const DEFAULT: Vec2 = Vec2::new(480.0, 460.0);
 pub(super) const MIN: Vec2 = Vec2::new(320.0, 240.0);
 const BAR_H: f32 = 40.0;
-/// The field and its button at the bottom.
-const INPUT_H: f32 = 92.0;
+/// The field and its buttons at the bottom, with a line under them for
+/// dictation's status and errors.
+const INPUT_H: f32 = 114.0;
+/// The field's own height (Send and the microphone beside it).
+const FIELD_H: f32 = 62.0;
 
 /// Where it is the first time: under the top bar, in the middle.
 pub(super) fn default_rect(work: Rect) -> Rect {
@@ -133,7 +136,7 @@ pub(super) fn show(
                 // twice and widened the window past the size he gave it.
                 let send_w = 74.0;
                 let inner = ui.max_rect();
-                let field = Rect::from_min_size(inner.min, vec2(inner.width() - send_w - 10.0, INPUT_H - 30.0));
+                let field = Rect::from_min_size(inner.min, vec2(inner.width() - send_w - 10.0, FIELD_H));
                 let send_rect = Rect::from_min_size(pos2(field.right() + 10.0, inner.top()), vec2(send_w, 30.0));
                 // the microphone under Send, as wide
                 let mic_rect = Rect::from_min_size(pos2(send_rect.left(), send_rect.bottom() + 6.0), vec2(send_w, 26.0));
@@ -331,7 +334,7 @@ fn mic_button(ui: &mut egui::Ui, d: &crate::dictation::DictationView, rect: Rect
     ui.painter().rect_filled(rect, 0.0, alpha(color, wash));
     ui.painter()
         .rect_stroke(rect, 0.0, Stroke::new(1.0, alpha(color, 0.8)), egui::StrokeKind::Inside);
-    let icon = if recording { "microphone-filled" } else { "microphone" };
+    let icon = "microphone-filled";
     if let Some(t) = crate::ui::icons::global(icon) {
         ui.painter().image(
             t.id(),

@@ -5184,6 +5184,7 @@ impl App {
 
     /// The microphone button: start, or stop and transcribe.
     pub(crate) fn dictation_toggle(&mut self) {
+        log::info!("dictation: the microphone button");
         if self.mcp_bridge.dictation.recording() {
             self.dictation_stop(false);
         } else {
@@ -5245,6 +5246,9 @@ impl App {
                 let hotkey = settings.hotkey.trim().to_owned();
                 let pressed = ke.state == ElementState::Pressed;
                 let action = self.mcp_bridge.dictation.hotkey(&name, pressed, ke.repeat, &hotkey, settings.hold);
+                if action != crate::dictation::HotkeyAction::None {
+                    log::info!("dictation: {action:?} by the {name} key");
+                }
                 match action {
                     crate::dictation::HotkeyAction::Start => self.dictation_start(),
                     crate::dictation::HotkeyAction::Stop => self.dictation_stop(false),
