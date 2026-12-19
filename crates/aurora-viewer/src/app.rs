@@ -6197,7 +6197,12 @@ impl App {
 
     /// Voice transmission wanted (microphone button / push-to-talk).
     fn talking(&self) -> bool {
-        if crate::cli::get().headless || self.minimized_mute.active || self.speak_denied().is_some() {
+        // what is dictated to the Agent Chat is never heard in world
+        if crate::cli::get().headless
+            || self.minimized_mute.active
+            || self.speak_denied().is_some()
+            || self.mcp_bridge.dictation.recording()
+        {
             false
         } else if self.settings.audio.mic_hold {
             self.mic_button_held || self.settings.keybinds.held(Action::PushToTalk, &self.down, self.mods())
@@ -28131,6 +28136,10 @@ impl ApplicationHandler for App {
             return;
         }
 
+        // Agent Chat dictation's hotkey, held while typing in the chat too
+        if !from_outside && self.dictation_key_event(&event) {
+            return;
+        }
         // the digits of a Windows Alt code typed in a text field are kept
         // from it (alt_codes.rs); the character comes at Alt's release
         // (typed in a window outside: `outside_alt_code_key` read it there)

@@ -8,7 +8,10 @@
 //! leave the field, the draft the board's "[re: <title>] " starts.
 
 use super::threads;
-use super::{AgentChatUiState, AgentControlAction, consume_exact_key, draw_lease_and_approval_section, submit};
+use super::{
+    AgentChatUiState, AgentControlAction, consume_exact_key, dictation_meter, dictation_status, dictation_tip,
+    draw_lease_and_approval_section, submit,
+};
 use crate::theme::Palette;
 use crate::ui::auryn_ops::look::{self, CYAN, DIM, PINK, PINK_SOFT, TEXT, alpha};
 use crate::ui::auryn_ops::{fit_rect, hdr_job};
@@ -19,8 +22,11 @@ use egui::{FontId, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
 pub(super) const DEFAULT: Vec2 = Vec2::new(480.0, 460.0);
 pub(super) const MIN: Vec2 = Vec2::new(320.0, 240.0);
 const BAR_H: f32 = 40.0;
-/// The field and its button at the bottom.
-const INPUT_H: f32 = 92.0;
+/// The field and its buttons at the bottom, with a line under them for
+/// dictation's status and errors.
+const INPUT_H: f32 = 114.0;
+/// The field's own height (Send and the microphone beside it).
+const FIELD_H: f32 = 62.0;
 
 /// Where it is the first time: under the top bar, in the middle.
 pub(super) fn default_rect(work: Rect) -> Rect {
@@ -130,8 +136,10 @@ pub(super) fn show(
                 // twice and widened the window past the size he gave it.
                 let send_w = 74.0;
                 let inner = ui.max_rect();
-                let field = Rect::from_min_size(inner.min, vec2(inner.width() - send_w - 10.0, INPUT_H - 30.0));
+                let field = Rect::from_min_size(inner.min, vec2(inner.width() - send_w - 10.0, FIELD_H));
                 let send_rect = Rect::from_min_size(pos2(field.right() + 10.0, inner.top()), vec2(send_w, 30.0));
+                // the microphone under Send, as wide
+                let mic_rect = Rect::from_min_size(pos2(send_rect.left(), send_rect.bottom() + 6.0), vec2(send_w, 26.0));
                 ui.painter().rect_filled(field, 0.0, alpha(look::NAVY_PLATE, 0.9));
                 let input_id = ui.make_persistent_id("agent_chat_input");
                 let has_focus = ui.memory(|m| m.has_focus(input_id));
@@ -176,6 +184,17 @@ pub(super) fn show(
                 }
                 if send_button(ui, aurora_i18n::tr!("agent-chat-send"), send_rect).clicked() {
                     send = true;
+                }
+                if chat_ui.dictation.enabled && mic_button(ui, &chat_ui.dictation, mic_rect).clicked() {
+                    out = Some(AgentControlAction::Dictate);
+                }
+                if let Some((line, is_error)) = dictation_status(&chat_ui.dictation) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(line).size(11.5).color(if is_error { PINK_SOFT } else { CYAN }));
+                        if chat_ui.dictation.phase == crate::dictation::Phase::Recording {
+                            dictation_meter(ui, chat_ui.dictation.level, 90.0, CYAN, alpha(look::NAVY_PLATE, 0.9));
+                        }
+                    });
                 }
                 if let Some(err) = &chat_ui.error {
                     ui.add(egui::Label::new(RichText::new(err).size(11.5).color(PINK_SOFT)).wrap());
@@ -300,6 +319,31 @@ fn pick(ui: &mut egui::Ui, s: &str, on: bool) -> bool {
             .hline(resp.rect.left()..=resp.rect.right(), resp.rect.bottom(), Stroke::new(1.5, CYAN));
     }
     resp.clicked()
+}
+
+/// The microphone: cyan at rest, pink and lit while it records.
+fn mic_button(ui: &mut egui::Ui, d: &crate::dictation::DictationView, rect: Rect) -> egui::Response {
+    let recording = d.phase == crate::dictation::Phase::Recording;
+    let resp = ui.interact(rect, egui::Id::unique("agent_chat_ops_mic"), Sense::click());
+    let color = if recording { PINK } else { CYAN };
+    let wash = match (recording, resp.hovered()) {
+        (true, _) => 0.38,
+        (false, true) => 0.22,
+        (false, false) => 0.08,
+    };
+    ui.painter().rect_filled(rect, 0.0, alpha(color, wash));
+    ui.painter()
+        .rect_stroke(rect, 0.0, Stroke::new(1.0, alpha(color, 0.8)), egui::StrokeKind::Inside);
+    let icon = "microphone-filled";
+    if let Some(t) = crate::ui::icons::global(icon) {
+        ui.painter().image(
+            t.id(),
+            Rect::from_center_size(rect.center(), Vec2::splat(rect.height() * 0.7)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            if recording { TEXT } else { CYAN },
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(dictation_tip(d))
 }
 
 fn send_button(ui: &mut egui::Ui, s: &str, rect: Rect) -> egui::Response {

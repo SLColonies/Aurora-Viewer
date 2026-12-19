@@ -50,6 +50,7 @@ mod deep_profile;
 mod demo;
 mod destination_guide;
 mod dev_toolbox;
+mod dictation;
 mod director;
 mod director_anim;
 mod director_capture;

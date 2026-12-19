@@ -2351,6 +2351,8 @@ pub struct Settings {
     pub audio: AudioSettings,
     /// The AURYN // OPS overlay (`ui::auryn_ops`).
     pub auryn_ops: AurynOpsSettings,
+    /// Agent Chat dictation (`dictation`).
+    pub dictation: DictationSettings,
     /// Parcel media and media on a prim.
     pub media: crate::media::MediaSettings,
     /// Name tag, minimap and chat colors (Firestorm color preferences).
@@ -2679,6 +2681,9 @@ pub struct AurynOpsSettings {
     pub players_rect: Option<[f32; 4]>,
     /// Where the Agent Chat is in the OPS look, and how big (x, y, w, h).
     pub chat_rect: Option<[f32; 4]>,
+    /// Where the panel of a tracker project is, and how big (x, y, w, h);
+    /// None: in the middle of the screen.
+    pub project_rect: Option<[f32; 4]>,
 }
 
 impl Default for AurynOpsSettings {
@@ -2701,6 +2706,59 @@ impl Default for AurynOpsSettings {
             board_rect: None,
             players_rect: None,
             chat_rect: None,
+            project_rect: None,
+        }
+    }
+}
+
+/// Agent Chat dictation (`dictation`, docs/DICTATION.md): speak a message
+/// to the agents, transcribed on this computer by a local Whisper.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DictationSettings {
+    /// The microphone button in Agent Chat, and the hotkey.
+    pub enabled: bool,
+    /// The key to hold (or press, see `hold`), by its key code name
+    /// ("AltRight", "F13", "Backquote"...); empty: the button only.
+    pub hotkey: String,
+    /// Hold the hotkey to record (true), or press it once to start and
+    /// once to stop.
+    pub hold: bool,
+    /// Send the transcription at once instead of leaving it in the input.
+    pub auto_send: bool,
+    /// The Python openai-whisper is installed in; empty: the one the
+    /// `whisper` command runs with.
+    pub python: String,
+    /// The Whisper model ("base.en", "small.en", "medium.en", "turbo"...).
+    pub model: String,
+    /// The spoken language ("en"); empty: Whisper guesses.
+    pub language: String,
+    /// Words Whisper should expect (names it would otherwise misspell).
+    pub prompt: String,
+}
+
+impl Default for DictationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: "AltRight".to_owned(),
+            hold: true,
+            auto_send: false,
+            python: String::new(),
+            model: "small.en".to_owned(),
+            language: "en".to_owned(),
+            prompt: String::new(),
+        }
+    }
+}
+
+impl DictationSettings {
+    pub fn engine(&self) -> crate::dictation::EngineConfig {
+        crate::dictation::EngineConfig {
+            python: self.python.clone(),
+            model: self.model.clone(),
+            language: self.language.clone(),
+            prompt: self.prompt.clone(),
         }
     }
 }
@@ -3486,6 +3544,7 @@ impl Default for Settings {
             legacy_toolbars: Default::default(),
             audio: AudioSettings::default(),
             auryn_ops: AurynOpsSettings::default(),
+            dictation: DictationSettings::default(),
             media: Default::default(),
             colors: ColorSettings::default(),
             keybinds: Default::default(),
